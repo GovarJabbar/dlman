@@ -20,7 +20,7 @@ const dismissed = new Set<string>();
 // Styles (inside Shadow DOM — fully isolated from host page)
 // ============================================================================
 
-function shadowCSS(): string {
+export function shadowCSS(): string {
   return `
 :host{all:initial;position:fixed;z-index:${Z};display:block;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -41,7 +41,7 @@ function shadowCSS(): string {
 .pill.open .chev{transform:rotate(180deg)}
 
 /* Close X */
-.x{position:absolute;top:-6px;right:-6px;width:16px;height:16px;border-radius:50%;background:#333;color:#999;border:1px solid #555;font-size:10px;line-height:14px;text-align:center;cursor:pointer;opacity:0;transition:opacity .15s,background .12s,color .12s;pointer-events:auto}
+.x{position:absolute;top:-8px;right:-8px;width:20px;height:20px;border-radius:50%;background:#333;color:#ccc;border:1px solid #555;font-size:14px;line-height:18px;text-align:center;cursor:pointer;opacity:.85;transition:opacity .15s,background .12s,color .12s;pointer-events:auto}
 .pill:hover .x{opacity:1}
 .x:hover{background:#c0392b;color:#fff;border-color:#c0392b}
 
@@ -65,11 +65,11 @@ function shadowCSS(): string {
 // ============================================================================
 
 /** Small download arrow for the logo badge */
-function logoSvg(): string {
+export function logoSvg(): string {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
 }
 
-function chevSvg(): string {
+export function chevSvg(): string {
   return `<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 }
 
@@ -77,7 +77,7 @@ function chevSvg(): string {
 // Helpers
 // ============================================================================
 
-function fmtSize(b: number): string {
+export function fmtSize(b: number): string {
   if (b < 1024) return `${b} B`;
   if (b < 1048576) return `${(b / 1024).toFixed(0)} KB`;
   if (b < 1073741824) return `${(b / 1048576).toFixed(1)} MB`;
@@ -88,6 +88,32 @@ function fmtBitrate(bps: number): string {
   if (bps < 1000) return `${bps} bps`;
   if (bps < 1e6) return `${(bps / 1000).toFixed(0)} kbps`;
   return `${(bps / 1e6).toFixed(1)} Mbps`;
+}
+
+/**
+ * Hide the pill in fullscreen: Fullscreen API, or browser fullscreen (F11) with
+ * the player stretched over the whole viewport. w/h = clientWidth/Height (excludes scrollbar).
+ */
+export function hideForFullscreen(
+  r: { left: number; top: number; right: number; bottom: number },
+  v: { fsEl: boolean; browserFullscreen: boolean; w: number; h: number },
+): boolean {
+  if (v.fsEl) return true;
+  if (!v.browserFullscreen) return false;
+  return r.left <= 1 && r.top <= 1 && r.right >= v.w - 1 && r.bottom >= v.h - 1;
+}
+
+let fsQuery: MediaQueryList | null = null;
+/** hideForFullscreen() with the live page state. */
+export function inFullscreen(r: { left: number; top: number; right: number; bottom: number }): boolean {
+  fsQuery ??= matchMedia('(display-mode: fullscreen)');
+  const de = document.documentElement;
+  return hideForFullscreen(r, {
+    fsEl: !!document.fullscreenElement,
+    browserFullscreen: fsQuery.matches || (innerWidth === screen.width && innerHeight === screen.height),
+    w: de.clientWidth,
+    h: de.clientHeight,
+  });
 }
 
 // ============================================================================
@@ -104,6 +130,7 @@ interface Overlay {
   pill: HTMLElement;
   dropdown: HTMLElement | null;
   rafId: number | null;
+  resizeObs: ResizeObserver;
   outsideListener: ((e: MouseEvent) => void) | null;
 }
 
@@ -119,6 +146,7 @@ export class VideoOverlayManager {
     this.resizeHandler = () => this.repositionAll();
     window.addEventListener('scroll', this.scrollHandler, { passive: true, capture: true });
     window.addEventListener('resize', this.resizeHandler, { passive: true });
+    document.addEventListener('fullscreenchange', this.resizeHandler);
   }
 
   // ---------- Public API ----------
@@ -178,16 +206,22 @@ export class VideoOverlayManager {
       }
     });
 
-    // Close X (visible on hover)
+    // Close X (always visible)
     const x = document.createElement('div');
     x.className = 'x';
     x.textContent = '×';
-    x.addEventListener('click', (e) => {
+    x.title = 'Hide';
+    x.setAttribute('role', 'button');
+    x.setAttribute('aria-label', 'Hide download button');
+    x.tabIndex = 0;
+    const hide = (e: Event) => {
       e.stopPropagation();
       e.preventDefault();
       dismissed.add(media.id);
       this.removeOverlay(media.id);
-    });
+    };
+    x.addEventListener('click', hide);
+    x.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') hide(e); });
     pill.appendChild(x);
 
     shadow.appendChild(pill);
@@ -200,8 +234,11 @@ export class VideoOverlayManager {
       pill,
       dropdown: null,
       rafId: null,
+      // Player resized by the page itself (CSS expand, async exit from fullscreen) — no window event fires.
+      resizeObs: new ResizeObserver(() => this.positionFixed(host, video)),
       outsideListener: null,
     };
+    overlay.resizeObs.observe(video);
 
     this.positionFixed(host, video);
     document.documentElement.appendChild(host);
@@ -223,7 +260,10 @@ export class VideoOverlayManager {
     for (const o of this.overlays.values()) this.cleanup(o);
     this.overlays.clear();
     if (this.scrollHandler) window.removeEventListener('scroll', this.scrollHandler, true);
-    if (this.resizeHandler) window.removeEventListener('resize', this.resizeHandler);
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      document.removeEventListener('fullscreenchange', this.resizeHandler);
+    }
   }
 
   // ---------- Positioning ----------
@@ -241,13 +281,14 @@ export class VideoOverlayManager {
 
   private positionFixed(host: HTMLElement, video: HTMLVideoElement): void {
     const vr = video.getBoundingClientRect();
-    if (vr.bottom < 0 || vr.top > window.innerHeight || vr.right < 0 || vr.left > window.innerWidth) {
+    const de = document.documentElement;
+    if (inFullscreen(vr) || vr.bottom < 0 || vr.top > de.clientHeight || vr.right < 0 || vr.left > de.clientWidth) {
       host.style.display = 'none';
       return;
     }
     host.style.display = 'block';
     const top = vr.top + 8;
-    const right = window.innerWidth - vr.right + 8;
+    const right = de.clientWidth - vr.right + 8;
     host.style.top = `${top}px`;
     host.style.right = `${right}px`;
     host.style.left = 'auto';
@@ -401,6 +442,7 @@ export class VideoOverlayManager {
 
   private cleanup(o: Overlay): void {
     o.host.remove();
+    o.resizeObs.disconnect();
     if (o.rafId) cancelAnimationFrame(o.rafId);
     if (o.video) o.video.removeAttribute(OVERLAY_ATTR);
     if (o.outsideListener) document.removeEventListener('click', o.outsideListener, true);
