@@ -41,7 +41,7 @@ export function shadowCSS(): string {
 .pill.open .chev{transform:rotate(180deg)}
 
 /* Close X */
-.x{position:absolute;top:-6px;right:-6px;width:16px;height:16px;border-radius:50%;background:#333;color:#999;border:1px solid #555;font-size:10px;line-height:14px;text-align:center;cursor:pointer;opacity:0;transition:opacity .15s,background .12s,color .12s;pointer-events:auto}
+.x{position:absolute;top:-8px;right:-8px;width:20px;height:20px;border-radius:50%;background:#333;color:#ccc;border:1px solid #555;font-size:14px;line-height:18px;text-align:center;cursor:pointer;opacity:.85;transition:opacity .15s,background .12s,color .12s;pointer-events:auto}
 .pill:hover .x{opacity:1}
 .x:hover{background:#c0392b;color:#fff;border-color:#c0392b}
 
@@ -90,6 +90,32 @@ function fmtBitrate(bps: number): string {
   return `${(bps / 1e6).toFixed(1)} Mbps`;
 }
 
+/**
+ * Hide the pill in fullscreen: Fullscreen API, or browser fullscreen (F11) with
+ * the player stretched over the whole viewport. w/h = clientWidth/Height (excludes scrollbar).
+ */
+export function hideForFullscreen(
+  r: { left: number; top: number; right: number; bottom: number },
+  v: { fsEl: boolean; browserFullscreen: boolean; w: number; h: number },
+): boolean {
+  if (v.fsEl) return true;
+  if (!v.browserFullscreen) return false;
+  return r.left <= 1 && r.top <= 1 && r.right >= v.w - 1 && r.bottom >= v.h - 1;
+}
+
+let fsQuery: MediaQueryList | null = null;
+/** hideForFullscreen() with the live page state. */
+export function inFullscreen(r: { left: number; top: number; right: number; bottom: number }): boolean {
+  fsQuery ??= matchMedia('(display-mode: fullscreen)');
+  const de = document.documentElement;
+  return hideForFullscreen(r, {
+    fsEl: !!document.fullscreenElement,
+    browserFullscreen: fsQuery.matches || (innerWidth === screen.width && innerHeight === screen.height),
+    w: de.clientWidth,
+    h: de.clientHeight,
+  });
+}
+
 // ============================================================================
 // VideoOverlayManager
 // ============================================================================
@@ -104,6 +130,7 @@ interface Overlay {
   pill: HTMLElement;
   dropdown: HTMLElement | null;
   rafId: number | null;
+  resizeObs: ResizeObserver;
   outsideListener: ((e: MouseEvent) => void) | null;
 }
 
@@ -119,6 +146,7 @@ export class VideoOverlayManager {
     this.resizeHandler = () => this.repositionAll();
     window.addEventListener('scroll', this.scrollHandler, { passive: true, capture: true });
     window.addEventListener('resize', this.resizeHandler, { passive: true });
+    document.addEventListener('fullscreenchange', this.resizeHandler);
   }
 
   // ---------- Public API ----------
@@ -178,16 +206,22 @@ export class VideoOverlayManager {
       }
     });
 
-    // Close X (visible on hover)
+    // Close X (always visible)
     const x = document.createElement('div');
     x.className = 'x';
     x.textContent = '×';
-    x.addEventListener('click', (e) => {
+    x.title = 'Hide';
+    x.setAttribute('role', 'button');
+    x.setAttribute('aria-label', 'Hide download button');
+    x.tabIndex = 0;
+    const hide = (e: Event) => {
       e.stopPropagation();
       e.preventDefault();
       dismissed.add(media.id);
       this.removeOverlay(media.id);
-    });
+    };
+    x.addEventListener('click', hide);
+    x.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') hide(e); });
     pill.appendChild(x);
 
     shadow.appendChild(pill);
@@ -200,8 +234,11 @@ export class VideoOverlayManager {
       pill,
       dropdown: null,
       rafId: null,
+      // Player resized by the page itself (CSS expand, async exit from fullscreen) — no window event fires.
+      resizeObs: new ResizeObserver(() => this.positionFixed(host, video)),
       outsideListener: null,
     };
+    overlay.resizeObs.observe(video);
 
     this.positionFixed(host, video);
     document.documentElement.appendChild(host);
@@ -223,7 +260,10 @@ export class VideoOverlayManager {
     for (const o of this.overlays.values()) this.cleanup(o);
     this.overlays.clear();
     if (this.scrollHandler) window.removeEventListener('scroll', this.scrollHandler, true);
-    if (this.resizeHandler) window.removeEventListener('resize', this.resizeHandler);
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      document.removeEventListener('fullscreenchange', this.resizeHandler);
+    }
   }
 
   // ---------- Positioning ----------
@@ -241,13 +281,14 @@ export class VideoOverlayManager {
 
   private positionFixed(host: HTMLElement, video: HTMLVideoElement): void {
     const vr = video.getBoundingClientRect();
-    if (vr.bottom < 0 || vr.top > window.innerHeight || vr.right < 0 || vr.left > window.innerWidth) {
+    const de = document.documentElement;
+    if (inFullscreen(vr) || vr.bottom < 0 || vr.top > de.clientHeight || vr.right < 0 || vr.left > de.clientWidth) {
       host.style.display = 'none';
       return;
     }
     host.style.display = 'block';
     const top = vr.top + 8;
-    const right = window.innerWidth - vr.right + 8;
+    const right = de.clientWidth - vr.right + 8;
     host.style.top = `${top}px`;
     host.style.right = `${right}px`;
     host.style.left = 'auto';
@@ -401,6 +442,7 @@ export class VideoOverlayManager {
 
   private cleanup(o: Overlay): void {
     o.host.remove();
+    o.resizeObs.disconnect();
     if (o.rafId) cancelAnimationFrame(o.rafId);
     if (o.video) o.video.removeAttribute(OVERLAY_ATTR);
     if (o.outsideListener) document.removeEventListener('click', o.outsideListener, true);

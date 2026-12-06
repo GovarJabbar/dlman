@@ -8,7 +8,7 @@
  * with ffmpeg. The button reuses the generic overlay's look.
  */
 
-import { shadowCSS, logoSvg, chevSvg, fmtSize } from './video-overlay';
+import { shadowCSS, logoSvg, chevSvg, fmtSize, inFullscreen } from './video-overlay';
 
 const SOCIAL_HOSTS = /(^|\.)(youtube\.com|facebook\.com|tiktok\.com)$/i;
 
@@ -82,6 +82,11 @@ function mainVideo(): HTMLVideoElement | null {
   return best;
 }
 
+/** Same video regardless of TikTok's handle (filled in late): "/@x/video/1" == "/@/video/1". */
+function videoKey(link: string | null): string | null {
+  return link && link.replace(/\/@[\w.-]*\/video\//, '/video/');
+}
+
 function send<T>(msg: object): Promise<T> {
   return browser.runtime.sendMessage(msg) as Promise<T>;
 }
@@ -93,6 +98,7 @@ export class SocialOverlay {
   private dd: HTMLElement | null = null;
   private link: string | null = null;
   private video: HTMLVideoElement | null = null;
+  private dismissed: string | null = null; // link whose button the user closed
   private timer: number;
   private onToast: (title: string, msg: string) => void;
   private outside = (e: MouseEvent) => {
@@ -112,6 +118,7 @@ export class SocialOverlay {
     this.pill.className = 'pill show';
     this.pill.setAttribute('role', 'button');
     this.pill.setAttribute('tabindex', '0');
+    this.pill.setAttribute('aria-label', 'Download this video');
     const logo = document.createElement('div');
     logo.className = 'logo';
     logo.innerHTML = logoSvg();
@@ -119,7 +126,24 @@ export class SocialOverlay {
     this.label.textContent = 'Download this video';
     const chev = document.createElement('span');
     chev.innerHTML = chevSvg();
-    this.pill.append(logo, this.label, chev);
+    // Close X: hides the button until the next video.
+    const x = document.createElement('div');
+    x.className = 'x';
+    x.textContent = '×';
+    x.title = 'Hide';
+    x.setAttribute('role', 'button');
+    x.setAttribute('aria-label', 'Hide download button');
+    x.tabIndex = 0;
+    const hide = (e: Event) => {
+      e.stopPropagation();
+      e.preventDefault();
+      this.dismissed = videoKey(this.link);
+      this.close();
+      this.host.style.display = 'none';
+    };
+    x.addEventListener('click', hide);
+    x.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && hide(e));
+    this.pill.append(logo, this.label, chev, x);
     this.pill.addEventListener('click', (e) => {
       e.stopPropagation();
       e.preventDefault();
@@ -146,9 +170,12 @@ export class SocialOverlay {
     if (link !== this.link) {
       this.link = link;
       this.close();
+      // A different video brings the button back (same video, e.g. TikTok handle filled in later: stays hidden).
+      if (link && videoKey(link) !== this.dismissed) this.dismissed = null;
     }
-    this.video = link ? video : null;
-    if (!this.video) {
+    this.video = link && videoKey(link) !== this.dismissed ? video : null;
+    if (!this.video || inFullscreen(this.video.getBoundingClientRect())) {
+      this.close();
       this.host.style.display = 'none';
       return;
     }
@@ -158,9 +185,10 @@ export class SocialOverlay {
     const yt = this.video.closest('#movie_player, .html5-video-player') as HTMLElement | null;
     const r = yt ? yt.getBoundingClientRect() : pictureRect(this.video);
     this.host.style.display = 'block';
-    const w = this.pill.offsetWidth, h = this.pill.offsetHeight, gap = 8;
+    const vw = document.documentElement.clientWidth; // excludes the scrollbar
+    const w = this.pill.offsetWidth + 8, h = this.pill.offsetHeight, gap = 8; // +8: the X sticks out right
     const fitsBelow = r.bottom + gap + h <= innerHeight - gap;
-    const fitsRight = r.right + gap + w <= innerWidth - gap;
+    const fitsRight = r.right + gap + w <= vw - gap;
     let top: number, left: number;
     // Portrait (TikTok, reels): beside it, tops aligned. Landscape: below, right edges aligned.
     if (fitsRight && (r.height > r.width || !fitsBelow)) {
@@ -174,7 +202,7 @@ export class SocialOverlay {
       left = r.right - w;
     }
     this.host.style.top = `${top}px`;
-    this.host.style.left = `${Math.min(Math.max(left, gap), innerWidth - w - gap)}px`;
+    this.host.style.left = `${Math.min(Math.max(left, gap), vw - w - gap)}px`;
     this.host.style.right = 'auto';
     // The menu opens toward the roomier side of the window.
     this.pill.classList.toggle('up', top > innerHeight / 2);
