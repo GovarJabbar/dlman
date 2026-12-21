@@ -865,3 +865,219 @@ pub async fn clear_all_downloads(state: State<'_, AppState>) -> Result<(), Strin
         })
         .await
 }
+
+/// Convert a completed video download into a Premiere-ready H.264 MP4 sibling file.
+#[tauri::command]
+pub async fn convert_download_to_mp4(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| format!("Invalid UUID: {e}"))?;
+    let path = state
+        .with_core_async(|core| async move { core.convert_download_to_mp4(uuid).await })
+        .await?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Extract the bundled browser extension ("chrome", "firefox", or "safari") to a
+/// user-accessible location and open/register it for one-click local installation.
+#[tauri::command]
+pub async fn install_local_extension(
+    app_handle: tauri::AppHandle,
+    browser: String,
+) -> Result<String, String> {
+    if browser == "safari" {
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("Safari extension is only available on macOS.".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(res_dir) = app_handle.path().resource_dir() {
+                candidates.push(res_dir.join("resources/extensions/safari/DLMan for Safari.app"));
+                candidates.push(res_dir.join("extensions/safari/DLMan for Safari.app"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("apps/desktop/src-tauri/resources/extensions/safari/DLMan for Safari.app"));
+                candidates.push(cwd.join("src-tauri/resources/extensions/safari/DLMan for Safari.app"));
+                candidates.push(cwd.join("resources/extensions/safari/DLMan for Safari.app"));
+            }
+
+            let source = candidates
+                .into_iter()
+                .find(|p| p.join("Contents/Info.plist").is_file())
+                .ok_or_else(|| {
+                    "Bundled Safari extension not found in this build. Use a macOS bundled DLMan release or run `pnpm build:macos:dmg`."
+                        .to_string()
+                })?;
+
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| "Could not determine HOME directory".to_string())?;
+            let apps_dir = home.join("Applications");
+            std::fs::create_dir_all(&apps_dir).map_err(|e| format!("Failed to create ~/Applications: {e}"))?;
+            let dest = apps_dir.join("DLMan for Safari.app");
+            if dest.exists() {
+                let is_dlman_safari = std::fs::read_to_string(dest.join("Contents/Info.plist"))
+                    .map(|s| s.contains("com.dlman.DLMan-for-Safari"))
+                    .unwrap_or(false);
+                if !is_dlman_safari {
+                    return Err(format!(
+                        "Refusing to overwrite unexpected app bundle at {}",
+                        dest.display()
+                    ));
+                }
+                std::fs::remove_dir_all(&dest)
+                    .map_err(|e| format!("Failed to replace previous DLMan for Safari.app: {e}"))?;
+            }
+            // Use ditto to preserve bundle structure, symlinks, and code signatures.
+            let status = std::process::Command::new("ditto")
+                .arg(&source)
+                .arg(&dest)
+                .status()
+                .map_err(|e| format!("Failed to copy Safari extension: {e}"))?;
+            if !status.success() {
+                return Err("Failed to copy DLMan for Safari.app".to_string());
+            }
+
+            // Ensure executable bits survive Tauri resource bundling.
+            use std::os::unix::fs::PermissionsExt;
+            for bin in [
+                dest.join("Contents/MacOS/DLMan for Safari"),
+                dest.join("Contents/PlugIns/DLMan for Safari Extension.appex/Contents/MacOS/DLMan for Safari Extension"),
+            ] {
+                if bin.is_file() {
+                    let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _ = std::process::Command::new("xattr").args(["-cr"]).arg(&dest).status();
+
+            // Re-sign ad-hoc only if Tauri resource copying invalidated the bundle signature.
+            let sig_ok = std::process::Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&dest)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !sig_ok {
+                let _ = std::process::Command::new("codesign")
+                    .args(["--force", "--deep", "--preserve-metadata=entitlements", "--sign", "-"])
+                    .arg(&dest)
+                    .status();
+            }
+
+            // Register the app with LaunchServices and the .appex with PlugInKit so Safari sees it immediately.
+            let ls_status = std::process::Command::new(
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            )
+            .args(["-f"])
+            .arg(&dest)
+            .status()
+            .map_err(|e| format!("Failed to register Safari app with LaunchServices: {e}"))?;
+            if !ls_status.success() {
+                return Err(format!("LaunchServices registration failed (exit {:?})", ls_status.code()));
+            }
+            let appex = dest.join("Contents/PlugIns/DLMan for Safari Extension.appex");
+            let pk_status = std::process::Command::new("pluginkit")
+                .args(["-a"])
+                .arg(&appex)
+                .status()
+                .map_err(|e| format!("Failed to run pluginkit: {e}"))?;
+            if !pk_status.success() {
+                return Err(format!("pluginkit failed to register Safari extension (exit {:?})", pk_status.code()));
+            }
+            let open_status = std::process::Command::new("open")
+                .arg("-a")
+                .arg(&dest)
+                .status()
+                .map_err(|e| format!("Failed to launch DLMan for Safari.app: {e}"))?;
+            if !open_status.success() {
+                return Err(format!("Failed to open DLMan for Safari.app (exit {:?})", open_status.code()));
+            }
+
+            return Ok(dest.to_string_lossy().into_owned());
+        }
+    }
+
+    let (res_sub, dev_sub, folder_name) = match browser.as_str() {
+        "chrome" => ("chrome", "chrome-mv3", "DLMan-Extension-Chrome"),
+        "firefox" => ("firefox", "firefox-mv2", "DLMan-Extension-Firefox"),
+        _ => return Err(format!("Unsupported browser: {browser}")),
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app_handle.path().resource_dir() {
+        candidates.push(res_dir.join("resources").join("extensions").join(res_sub));
+        candidates.push(res_dir.join("extensions").join(res_sub));
+    }
+    // Dev-mode fallback when running from the source tree
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("apps/extension/dist").join(dev_sub));
+        candidates.push(cwd.join("../extension/dist").join(dev_sub));
+        candidates.push(cwd.join("../../apps/extension/dist").join(dev_sub));
+    }
+
+    let source = candidates
+        .into_iter()
+        .find(|p| p.join("manifest.json").is_file())
+        .ok_or_else(|| {
+            "Bundled extension not found in this build. Use a bundled DLMan release or build with `pnpm build:bundled`."
+                .to_string()
+        })?;
+
+    // Use a stable app-managed directory (independent of the user's download folder) that is
+    // still browsable in Chrome/Firefox's file picker.
+    let base_dir: PathBuf = {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Applications").join("DLMan Extensions"))
+                .ok_or_else(|| "Could not determine HOME directory".to_string())?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            app_handle
+                .path()
+                .app_data_dir()
+                .map(|d| d.join("extensions"))
+                .map_err(|e| format!("Failed to resolve app data directory: {e}"))?
+        }
+    };
+    let dest = base_dir.join(folder_name);
+    if dest.exists() {
+        let managed = dest.join(".dlman-managed").is_file()
+            || std::fs::read_to_string(dest.join("manifest.json"))
+                .map(|s| s.contains("DLMan"))
+                .unwrap_or(false);
+        if !managed {
+            return Err(format!(
+                "Refusing to overwrite non-DLMan directory at {}",
+                dest.display()
+            ));
+        }
+        std::fs::remove_dir_all(&dest)
+            .map_err(|e| format!("Failed to replace previous extension folder: {e}"))?;
+    }
+    copy_dir_recursive(&source, &dest).map_err(|e| format!("Failed to extract extension: {e}"))?;
+    let _ = std::fs::write(dest.join(".dlman-managed"), "dlman\n");
+
+    let dest_str = dest.to_string_lossy().into_owned();
+    let _ = open_folder(dest_str.clone()).await;
+    Ok(dest_str)
+}

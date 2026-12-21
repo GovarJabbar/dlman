@@ -75,6 +75,10 @@ pub struct DlmanCore {
     /// Active HLS/DASH download tasks (keyed by download UUID).
     /// Used for pause/cancel — abort_handle kills all in-flight segment requests.
     hls_tasks: Arc<RwLock<HashMap<Uuid, HlsTaskHandle>>>,
+    /// Serializes heavy FFmpeg H.264 transcodes (1 at a time so CPU/GPU isn't saturated).
+    transcode_sem: Arc<tokio::sync::Semaphore>,
+    /// Tracks downloads currently being converted to H.264 MP4 (prevents duplicate jobs).
+    converting_ids: Arc<RwLock<std::collections::HashSet<Uuid>>>,
 }
 
 impl DlmanCore {
@@ -116,6 +120,8 @@ impl DlmanCore {
             settings: Arc::new(RwLock::new(settings)),
             event_tx,
             hls_tasks: Arc::new(RwLock::new(HashMap::new())),
+            transcode_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            converting_ids: Arc::new(RwLock::new(std::collections::HashSet::new())),
         };
         
         // Start the scheduler background task
@@ -328,14 +334,15 @@ impl DlmanCore {
     /// A YouTube / Facebook / TikTok video as one finished file: the page is
     /// resolved again here (fresh, short-lived media URLs) and the chosen format
     /// is queued like any download. YouTube above 360p comes as a video and an
-    /// audio track: both are downloaded, then joined with ffmpeg (`-c copy`) and
-    /// the list keeps one entry.
+    /// audio track: both are downloaded, then joined with ffmpeg (`-c copy`), or
+    /// transcoded to Premiere-ready H.264 MP4 when `convert_to_mp4` is true.
     pub async fn add_social_download(
         &self,
         page: &str,
         format_id: &str,
         destination: PathBuf,
         queue_id: Uuid,
+        convert_to_mp4: bool,
     ) -> Result<Vec<Download>, DlmanError> {
         let video = social::resolve(page).await?;
         let format = video
@@ -344,14 +351,21 @@ impl DlmanCore {
             .find(|f| f.id == format_id)
             .cloned()
             .ok_or_else(|| DlmanError::Unknown("That quality is no longer offered — open the menu again".into()))?;
+        if convert_to_mp4 && !format.can_convert_mp4 {
+            return Err(DlmanError::Unknown(
+                "This quality is already H.264 MP4 or HDR and does not support automatic SDR H.264 conversion".into(),
+            ));
+        }
         let stem = crate::filename::sanitize_filename(&video.title).unwrap_or_else(|| "video".into());
+        // Always download under the stream's native container extension first so a cancelled
+        // download or failed transcode never leaves WebM bytes misnamed as `.mp4`.
         let final_name = self.unique_filename(&destination, &format!("{stem}.{}", format.ext), None).await;
 
         if format.extract_audio {
             // Facebook / TikTok have no separate audio file: download the (small) video
             // under the .m4a name, then keep only its sound.
             let ffmpeg = social::find_tool("ffmpeg").ok_or_else(|| {
-                DlmanError::Unknown("ffmpeg is needed for audio only (brew install ffmpeg)".into())
+                DlmanError::Unknown("ffmpeg is needed for audio only (install ffmpeg or use a bundled DLMan build)".into())
             })?;
             let rx = self.subscribe();
             let d = self.add_social_part(&format.video_url, &destination, queue_id, final_name, &video).await?;
@@ -360,20 +374,40 @@ impl DlmanCore {
             self.spawn_social_extract(rx, ffmpeg, d.clone());
             return Ok(vec![d]);
         }
-        let Some(audio_url) = format.audio_url.clone() else {
+        let Some((audio_url, audio_ext, audio_is_aac)) = (if convert_to_mp4 {
+            format
+                .aac_audio_url
+                .clone()
+                .map(|u| (u, "m4a".to_string(), true))
+                .or_else(|| {
+                    format.audio_url.clone().map(|u| {
+                        let ext = format.audio_ext.clone().unwrap_or_else(|| "m4a".into());
+                        let is_aac = ext == "m4a";
+                        (u, ext, is_aac)
+                    })
+                })
+        } else {
+            format.audio_url.clone().map(|u| {
+                let ext = format.audio_ext.clone().unwrap_or_else(|| "m4a".into());
+                let is_aac = ext == "m4a";
+                (u, ext, is_aac)
+            })
+        }) else {
             let d = self.add_social_part(&format.video_url, &destination, queue_id, final_name, &video).await?;
             return Ok(vec![d]);
         };
         let ffmpeg = social::find_tool("ffmpeg").ok_or_else(|| {
-            DlmanError::Unknown("ffmpeg is needed to join YouTube video + audio (brew install ffmpeg), or pick the single-file quality".into())
+            DlmanError::Unknown("ffmpeg is needed to join YouTube video + audio (install ffmpeg or use a bundled DLMan build), or pick the single-file quality".into())
         })?;
-        // One entry in the list: the video, under the final name. The audio track
-        // downloads alongside it into the scratch dir and is joined in when the video completes.
+        // One entry in the list: the video, under its native name until conversion commits `.mp4`.
         let rx = self.subscribe(); // before the video starts, so its completion isn't missed
         let v = self.add_social_part(&format.video_url, &destination, queue_id, final_name, &video).await?;
+        // Lock this entry immediately so manual "Convert to MP4" cannot race on the silent
+        // intermediate file while download / audio fetch / merge / conversion is pending.
+        self.converting_ids.write().await.insert(v.id);
         // ponytail: the join waits in memory — quit DLMan mid-download and the file
         // stays video-only. Persist a "merge" job if that bites.
-        self.spawn_social_merge(rx, ffmpeg, v.clone(), audio_url, page.to_string(), format_id.to_string());
+        self.spawn_social_merge(rx, ffmpeg, v.clone(), audio_url, audio_ext, audio_is_aac, page.to_string(), format_id.to_string(), convert_to_mp4, stem);
         Ok(vec![v])
     }
 
@@ -402,34 +436,46 @@ impl DlmanCore {
         Ok(d)
     }
 
-    fn spawn_social_merge(&self, mut rx: broadcast::Receiver<CoreEvent>, ffmpeg: PathBuf, video: Download, audio_url: String, page: String, format_id: String) {
+    fn spawn_social_merge(&self, mut rx: broadcast::Receiver<CoreEvent>, ffmpeg: PathBuf, video: Download, audio_url: String, audio_ext: String, audio_is_aac: bool, page: String, format_id: String, convert_to_mp4: bool, stem: String) {
         let core = self.clone();
         tokio::spawn(async move {
-            let audio = video.destination.join(".dlman-cache").join(format!("{}.audio.m4a", video.id));
+            struct PostProcessGuard {
+                id: Uuid,
+                set: Arc<RwLock<std::collections::HashSet<Uuid>>>,
+            }
+            impl Drop for PostProcessGuard {
+                fn drop(&mut self) {
+                    let id = self.id;
+                    let set = self.set.clone();
+                    tokio::spawn(async move {
+                        set.write().await.remove(&id);
+                    });
+                }
+            }
+            let _pp_guard = PostProcessGuard { id: video.id, set: core.converting_ids.clone() };
+
             let fail = |e: String| {
                 let core = core.clone();
                 let id = video.id;
                 let name = video.filename.clone();
                 async move {
                     tracing::error!("[social] {}", e);
-                    // On the entry itself, not only the console. It stays Completed — the file
-                    // is real and plays — because Failed would offer a Retry that can't add the
-                    // audio back (the segments are merged and gone).
-                    let msg = format!("No sound: {e}. The video was kept without audio.");
+                    let msg = if convert_to_mp4 {
+                        format!("MP4 conversion failed: {e}")
+                    } else {
+                        format!("No sound: {e}. The video was kept without audio.")
+                    };
                     if let Ok(Some(mut d)) = core.download_manager.db().load_download(id).await {
                         d.error = Some(msg.clone());
                         let _ = core.download_manager.db().upsert_download(&d).await;
                         core.emit(CoreEvent::DownloadUpdated { download: d });
                     }
-                    core.emit(CoreEvent::Error { message: format!("{name}: {e}"), context: Some("The video was kept without sound.".into()) });
+                    core.emit(CoreEvent::Error {
+                        message: format!("{name}: {e}"),
+                        context: Some(if convert_to_mp4 { "MP4 conversion failed.".into() } else { "The video was kept without sound.".into() }),
+                    });
                 }
             };
-            // Wait for the video entry to finish (paused/failed/cancelled: a resume or
-            // retry still ends in Completed). The audio is fetched after, not alongside:
-            // a cancelled video that's never resumed then costs no audio traffic, and the
-            // track is small next to the video.
-            // ponytail: one task + receiver per unfinished social video until the app quits;
-            // persist a merge job if that ever adds up.
             let done = loop {
                 match rx.recv().await {
                     Ok(CoreEvent::DownloadStatusChanged { id, status, .. }) if id == video.id => match status {
@@ -452,24 +498,80 @@ impl DlmanCore {
             if !done {
                 return;
             }
-            // Fresh audio link: the one from the menu may have expired while the video downloaded.
-            let audio_url = match social::resolve(&page).await.ok().and_then(|v| {
-                v.formats.into_iter().find(|f| f.id == format_id).and_then(|f| f.audio_url)
+            // Fresh audio link: track actual URL + ext + codec together so a fallback
+            // from AAC to Opus never runs `-c:a copy` into MP4.
+            let (audio_url, audio_ext, audio_is_aac) = match social::resolve(&page).await.ok().and_then(|v| {
+                v.formats.into_iter().find(|f| f.id == format_id).and_then(|f| {
+                    if convert_to_mp4 {
+                        f.aac_audio_url.map(|u| (u, "m4a".to_string(), true)).or_else(|| {
+                            f.audio_url.map(|u| {
+                                let ext = f.audio_ext.unwrap_or_else(|| "m4a".into());
+                                let is_aac = ext == "m4a";
+                                (u, ext, is_aac)
+                            })
+                        })
+                    } else {
+                        f.audio_url.map(|u| {
+                            let ext = f.audio_ext.unwrap_or_else(|| "m4a".into());
+                            let is_aac = ext == "m4a";
+                            (u, ext, is_aac)
+                        })
+                    }
+                })
             }) {
-                Some(u) => u,
-                None => audio_url,
+                Some(t) => t,
+                None => (audio_url, audio_ext, audio_is_aac),
             };
+            let audio = video.destination.join(".dlman-cache").join(format!("{}.audio.{audio_ext}", video.id));
             let a = social::fetch_ranged(&audio_url, &audio).await;
             match a {
                 Err(e) => fail(format!("audio track failed: {e}")).await,
                 Ok(()) => {
-                    if let Err(e) = core.join_social_audio(&ffmpeg, &video, &audio).await {
+                    if convert_to_mp4 {
+                        let Ok(_permit) = core.transcode_sem.clone().acquire_owned().await else {
+                            fail("transcode queue closed".into()).await;
+                            let _ = tokio::fs::remove_file(&audio).await;
+                            return;
+                        };
+                        let res = core.join_social_convert_mp4(&ffmpeg, &video, &audio, audio_is_aac, &stem).await;
+                        if let Err(e) = res {
+                            // Fall back to joining audio into the native file (transcoding AAC -> Opus
+                            // if the native container is WebM, since WebM rejects AAC).
+                            let fb_args = Self::fallback_audio_join_args(&video.filename, audio_is_aac);
+                            match core.ffmpeg_in_place(&ffmpeg, video.id, fb_args, Some(&audio)).await {
+                                Ok(()) => fail(format!("couldn't convert to MP4 ({e}); kept original format with audio")).await,
+                                Err(fe) => fail(format!("couldn't convert to MP4 ({e}) and fallback audio join failed ({fe}); file kept without sound")).await,
+                            }
+                        }
+                    } else if let Err(e) = core.join_social_audio(&ffmpeg, &video, &audio).await {
                         fail(format!("couldn't join the audio: {e}")).await;
                     }
                 }
             }
             let _ = tokio::fs::remove_file(&audio).await;
         });
+    }
+
+    /// FFmpeg args for joining `audio` into the native video container during fallback.
+    /// WebM rejects AAC audio, so AAC must be encoded to Opus when falling back into `.webm`.
+    fn fallback_audio_join_args(filename: &str, audio_is_aac: bool) -> &'static [&'static str] {
+        if filename.to_ascii_lowercase().ends_with(".webm") && audio_is_aac {
+            &["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "160k"]
+        } else {
+            &["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
+        }
+    }
+
+    /// Inspect `ffmpeg -i` stderr to detect HDR transfer/color metadata and whether audio is AAC.
+    fn parse_ffmpeg_probe(stderr: &str) -> (bool, bool) {
+        let low = stderr.to_ascii_lowercase();
+        let is_hdr = low.contains("smpte2084")
+            || low.contains("arib-std-b67")
+            || low.contains("bt2020")
+            || low.contains("yuv420p10")
+            || low.contains("vp9 (profile 2)");
+        let audio_is_aac = low.lines().any(|l| l.contains("audio:") && l.contains("aac"));
+        (is_hdr, audio_is_aac)
     }
 
     /// Wait for `d` to complete, then replace the file with just its sound.
@@ -511,6 +613,240 @@ impl DlmanCore {
         self.ffmpeg_in_place(ffmpeg, video.id, &["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"], Some(audio)).await
     }
 
+    /// Reserve a collision-free output path atomically using `create_new(true)`.
+    fn reserve_unique_file(destination: &std::path::Path, desired: &str) -> Result<(String, PathBuf), DlmanError> {
+        let (stem, extension) = crate::filename::split_stem_ext(desired);
+        for i in 0..1000u32 {
+            let candidate = if i == 0 {
+                desired.to_string()
+            } else {
+                match extension {
+                    Some(ext) => format!("{stem} ({i}).{ext}"),
+                    None => format!("{stem} ({i})"),
+                }
+            };
+            let path = destination.join(&candidate);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok((candidate, path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(DlmanError::Unknown("Could not allocate a unique output filename".into()))
+    }
+
+    /// Join separate video + audio into a Premiere-ready H.264 MP4 (`yuv420p`, `avc1`, bt709, AAC).
+    /// Writes to a freshly reserved `.mp4` path, removes the native video file, and updates the DB row.
+    async fn join_social_convert_mp4(&self, ffmpeg: &PathBuf, video: &Download, audio: &PathBuf, audio_is_aac: bool, stem: &str) -> Result<(), DlmanError> {
+        let Some(d) = self.download_manager.db().load_download(video.id).await? else { return Ok(()) };
+        let src = d.destination.join(&d.filename);
+        let tmp = d.destination.join(".dlman-cache").join(format!("{}.out.mp4", d.id));
+        tokio::fs::create_dir_all(tmp.parent().unwrap()).await?;
+
+        let a_args: &[&str] = if audio_is_aac { &["-c:a", "copy"] } else { &["-c:a", "aac", "-b:a", "192k"] };
+        let run_enc = |v_args: &[&str]| {
+            let ffmpeg = ffmpeg.clone();
+            let src = src.clone();
+            let audio = audio.clone();
+            let tmp = tmp.clone();
+            let v_args: Vec<String> = v_args.iter().map(|s| s.to_string()).collect();
+            let a_args: Vec<String> = a_args.iter().map(|s| s.to_string()).collect();
+            async move {
+                let mut cmd = tokio::process::Command::new(&ffmpeg);
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000);
+                let f = |p: &std::path::Path| { let mut s = std::ffi::OsString::from("file:"); s.push(p); s };
+                let out = cmd
+                    .args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(f(&src))
+                    .arg("-i").arg(f(&audio))
+                    .args(["-map", "0:v:0", "-map", "1:a:0"])
+                    .args(&v_args)
+                    .args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"])
+                    .args(&a_args)
+                    .args(["-movflags", "+faststart"])
+                    .arg(f(&tmp))
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                if !out.status.success() {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let msg = String::from_utf8_lossy(&out.stderr);
+                    return Err(DlmanError::Unknown(format!("ffmpeg: {}", msg.trim().lines().last().unwrap_or("failed"))));
+                }
+                Ok(())
+            }
+        };
+
+        let mut encoded = false;
+        #[cfg(target_os = "macos")]
+        {
+            match run_enc(&["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-profile:v", "high"]).await {
+                Ok(()) => encoded = true,
+                Err(e) => tracing::warn!("[social] VideoToolbox H.264 failed ({e}), falling back to libx264"),
+            }
+        }
+        if !encoded {
+            run_enc(&["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]).await?;
+        }
+
+        // Entry removed while transcoding: drop the output cleanly.
+        let Some(mut d) = self.download_manager.db().load_download(video.id).await?.filter(|_| src.exists()) else {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Ok(());
+        };
+        let (out_name, dst) = if d.filename.to_ascii_lowercase().ends_with(".mp4") {
+            (d.filename.clone(), src.clone())
+        } else {
+            Self::reserve_unique_file(&d.destination, &format!("{stem}.mp4"))?
+        };
+        if let Err(e) = tokio::fs::rename(&tmp, &dst).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if dst != src {
+                let _ = tokio::fs::remove_file(&dst).await;
+            }
+            return Err(e.into());
+        }
+        if let Ok(m) = tokio::fs::metadata(&dst).await {
+            d.size = Some(m.len());
+            d.downloaded = m.len();
+        }
+        d.filename = out_name;
+        d.error = None;
+        self.download_manager.db().upsert_download(&d).await?;
+        if dst != src {
+            let _ = tokio::fs::remove_file(&src).await;
+        }
+        self.emit(CoreEvent::DownloadUpdated { download: d });
+        info!("[social] H.264 MP4 ready: {:?}", dst);
+        Ok(())
+    }
+
+    /// Convert an existing completed download into a Premiere-ready H.264 MP4 sibling file,
+    /// keeping the original untouched. Rejects HDR inputs (prevents washed-out SDR output),
+    /// deduplicates concurrent jobs, and allocates the destination atomically right before commit.
+    pub async fn convert_download_to_mp4(&self, id: Uuid) -> Result<PathBuf, DlmanError> {
+        {
+            let mut active = self.converting_ids.write().await;
+            if !active.insert(id) {
+                return Err(DlmanError::Unknown("This video is still merging or already being converted to MP4".into()));
+            }
+        }
+        struct ActiveGuard {
+            id: Uuid,
+            set: Arc<RwLock<std::collections::HashSet<Uuid>>>,
+        }
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                let id = self.id;
+                let set = self.set.clone();
+                tokio::spawn(async move {
+                    set.write().await.remove(&id);
+                });
+            }
+        }
+        let _active_guard = ActiveGuard { id, set: self.converting_ids.clone() };
+        let _permit = self.transcode_sem.clone().acquire_owned().await
+            .map_err(|_| DlmanError::Unknown("Transcode queue closed".into()))?;
+
+        let ffmpeg = social::find_tool("ffmpeg").ok_or_else(|| {
+            DlmanError::Unknown("ffmpeg is required to convert to MP4".into())
+        })?;
+        let d = self.download_manager.db().load_download(id).await?.ok_or(DlmanError::NotFound(id))?;
+        let src = d.destination.join(&d.filename);
+        if !src.exists() {
+            return Err(DlmanError::Unknown("Downloaded file no longer exists on disk".into()));
+        }
+
+        // Probe input stream metadata via ffmpeg -i to reject HDR (avoid washed-out 8-bit SDR)
+        // and stream-copy audio when already AAC.
+        let (is_hdr, audio_is_aac) = {
+            let mut probe = tokio::process::Command::new(&ffmpeg);
+            #[cfg(windows)]
+            probe.creation_flags(0x08000000);
+            let mut f = std::ffi::OsString::from("file:");
+            f.push(&src);
+            if let Ok(out) = probe.args(["-nostdin", "-hide_banner", "-i"]).arg(f).kill_on_drop(true).output().await {
+                Self::parse_ffmpeg_probe(&String::from_utf8_lossy(&out.stderr))
+            } else {
+                (false, false)
+            }
+        };
+        if is_hdr {
+            return Err(DlmanError::Unknown(
+                "HDR (10-bit) video cannot be converted to 8-bit SDR H.264 without tone mapping; keep the original HDR file or download an SDR quality."
+                    .into(),
+            ));
+        }
+
+        let (stem, ext) = crate::filename::split_stem_ext(&d.filename);
+        let desired = if ext.map_or(false, |e| e.eq_ignore_ascii_case("mp4")) {
+            format!("{stem} (H.264).mp4")
+        } else {
+            format!("{stem}.mp4")
+        };
+        let tmp = d.destination.join(".dlman-cache").join(format!("{}.conv.mp4", Uuid::new_v4()));
+        tokio::fs::create_dir_all(tmp.parent().unwrap()).await?;
+        let a_args: &[&str] = if audio_is_aac { &["-c:a", "copy"] } else { &["-c:a", "aac", "-b:a", "192k"] };
+
+        let run_enc = |v_args: &[&str]| {
+            let ffmpeg = ffmpeg.clone();
+            let src = src.clone();
+            let tmp = tmp.clone();
+            let v_args: Vec<String> = v_args.iter().map(|s| s.to_string()).collect();
+            let a_args: Vec<String> = a_args.iter().map(|s| s.to_string()).collect();
+            async move {
+                let mut cmd = tokio::process::Command::new(&ffmpeg);
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000);
+                let f = |p: &std::path::Path| { let mut s = std::ffi::OsString::from("file:"); s.push(p); s };
+                let out = cmd
+                    .args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(f(&src))
+                    .args(["-map", "0:v:0", "-map", "0:a:0?"])
+                    .args(&v_args)
+                    .args(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"])
+                    .args(&a_args)
+                    .args(["-movflags", "+faststart"])
+                    .arg(f(&tmp))
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                if !out.status.success() {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let msg = String::from_utf8_lossy(&out.stderr);
+                    return Err(DlmanError::Unknown(format!("ffmpeg: {}", msg.trim().lines().last().unwrap_or("failed"))));
+                }
+                Ok(())
+            }
+        };
+
+        let mut encoded = false;
+        #[cfg(target_os = "macos")]
+        {
+            match run_enc(&["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-profile:v", "high"]).await {
+                Ok(()) => encoded = true,
+                Err(e) => tracing::warn!("[convert] VideoToolbox H.264 failed ({e}), falling back to libx264"),
+            }
+        }
+        if !encoded {
+            run_enc(&["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]).await?;
+        }
+        // Reserve destination right before commit so a crash mid-encode never leaves a 0-byte file.
+        let (_out_name, dst) = match Self::reserve_unique_file(&d.destination, &desired) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = tokio::fs::rename(&tmp, &dst).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let _ = tokio::fs::remove_file(&dst).await;
+            return Err(e.into());
+        }
+        info!("[convert] H.264 MP4 saved: {:?}", dst);
+        Ok(dst)
+    }
+
     /// Run ffmpeg on entry `id`'s finished file (plus `extra` as a second input) into
     /// a temp file, then swap it in and update the entry's size. Nothing happens if
     /// the entry or its file was removed meanwhile.
@@ -521,13 +857,19 @@ impl DlmanCore {
         let tmp = d.destination.join(".dlman-cache").join(format!("{}.out.{ext}", d.id));
         tokio::fs::create_dir_all(tmp.parent().unwrap()).await?;
         let mut cmd = tokio::process::Command::new(ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         // "file:" so no path can read as an ffmpeg option or protocol.
         let f = |p: &std::path::Path| { let mut s = std::ffi::OsString::from("file:"); s.push(p); s };
         cmd.args(["-nostdin", "-y", "-loglevel", "error", "-i"]).arg(f(&file));
         if let Some(x) = extra {
             cmd.arg("-i").arg(f(x));
         }
-        let out = cmd.args(args).args(["-movflags", "+faststart"]).arg(f(&tmp)).kill_on_drop(true).output().await?;
+        cmd.args(args);
+        if matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4a" | "mov") {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        let out = cmd.arg(f(&tmp)).kill_on_drop(true).output().await?;
         if !out.status.success() {
             let _ = tokio::fs::remove_file(&tmp).await;
             let msg = String::from_utf8_lossy(&out.stderr);
@@ -1678,7 +2020,11 @@ impl DlmanCore {
         let ts = ts_path.to_path_buf();
         let mp4 = mp4_path.clone();
 
-        let result = tokio::process::Command::new("ffmpeg")
+        let ffmpeg = social::find_tool("ffmpeg")?;
+        let mut cmd = tokio::process::Command::new(ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let result = cmd
             .args(["-y", "-i"])
             .arg(&ts)
             .args(["-c", "copy", "-movflags", "+faststart"])
@@ -1773,5 +2119,34 @@ impl std::fmt::Debug for DlmanCore {
             .field("download_manager", &"DownloadManager")
             .field("queue_manager", &"QueueManager")
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod social_convert_tests {
+    use super::DlmanCore;
+
+    #[test]
+    fn webm_aac_fallback_transcodes_to_opus() {
+        let args = DlmanCore::fallback_audio_join_args("clip.webm", true);
+        assert!(args.contains(&"libopus"), "WebM rejects AAC so fallback must encode to Opus: {args:?}");
+        assert!(args.contains(&"-c:v") && args.contains(&"copy"));
+        assert_eq!(
+            DlmanCore::fallback_audio_join_args("clip.webm", false),
+            &["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
+        );
+        assert_eq!(
+            DlmanCore::fallback_audio_join_args("clip.mp4", true),
+            &["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]
+        );
+    }
+
+    #[test]
+    fn ffmpeg_probe_detects_hdr_and_aac() {
+        let hdr = "Stream #0:0: Video: vp9 (Profile 2), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160\nStream #0:1: Audio: opus, 48000 Hz";
+        assert_eq!(DlmanCore::parse_ffmpeg_probe(hdr), (true, false));
+
+        let sdr = "Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv, bt709), 3840x2160\nStream #0:1: Audio: aac (LC), 44100 Hz";
+        assert_eq!(DlmanCore::parse_ffmpeg_probe(sdr), (false, true));
     }
 }

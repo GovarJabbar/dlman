@@ -13,7 +13,8 @@ async fn main() {
     let core = DlmanCore::new(dir.join("data")).await.unwrap();
     let f = v.formats.iter().find(|f| want.as_deref().map_or(true, |w| f.id == w)).unwrap().clone();
     println!("FORMAT {} {}", f.id, f.label);
-    core.add_social_download(&link, &f.id, dir.join("out"), uuid::Uuid::nil()).await.unwrap();
+    let convert = std::env::args().nth(3).as_deref() == Some("--mp4");
+    core.add_social_download(&link, &f.id, dir.join("out"), uuid::Uuid::nil(), convert).await.unwrap();
     let t = std::time::Instant::now();
     while t.elapsed().as_secs() < 240 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

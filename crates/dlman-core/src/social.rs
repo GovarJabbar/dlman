@@ -21,12 +21,25 @@ pub struct SocialFormat {
     pub id: String,
     pub label: String,
     pub size: Option<u64>,
+    /// True when this SDR video stream is not H.264 (e.g. VP9 WebM or SDR AV1 MP4), so the
+    /// extension can offer a one-click Premiere-ready H.264 MP4 conversion.
+    pub can_convert_mp4: bool,
+    /// Button text for the inline conversion action ("→ MP4" for WebM/MKV, "→ H.264" for AV1 MP4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub convert_label: Option<String>,
     #[serde(skip)]
     pub video_url: String,
-    /// Separate audio track to merge with `video_url` (YouTube above 360p).
+    /// Separate audio track to merge with `video_url` (YouTube adaptive streams).
     #[serde(skip)]
     pub audio_url: Option<String>,
-    /// Extension of the finished file ("mp4" / "m4a").
+    /// Extension of the separate audio track ("m4a" / "webm") when `audio_url` is set.
+    #[serde(skip)]
+    pub audio_ext: Option<String>,
+    /// Optional AAC (`audio/mp4`) stream used when converting non-MP4 formats to H.264 MP4
+    /// so audio can be stream-copied losslessly (`-c:a copy`).
+    #[serde(skip)]
+    pub aac_audio_url: Option<String>,
+    /// Extension of the finished file ("mp4" / "webm" / "mkv" / "m4a").
     #[serde(skip)]
     pub ext: String,
     /// `video_url` is a video: keep only its sound (ffmpeg `-vn -c:a copy`) — the
@@ -41,8 +54,12 @@ impl SocialFormat {
             id: id.into(),
             label: "Audio only · M4A".into(),
             size: None,
+            can_convert_mp4: false,
+            convert_label: None,
             video_url: video.video_url.clone(),
             audio_url: None,
+            audio_ext: None,
+            aac_audio_url: None,
             ext: "m4a".into(),
             extract_audio: true,
         }
@@ -255,17 +272,31 @@ async fn youtube_ytdlp(ytdlp: &std::path::Path, id: &str) -> Result<SocialVideo,
 
 /// `yt-dlp -J <url>`; `url` must already be a checked site link.
 async fn run_ytdlp(ytdlp: &std::path::Path, url: &str) -> Result<Value, DlmanError> {
-    // A GUI app's PATH lacks Homebrew's, where yt-dlp finds deno for the JS challenge.
+    // Prepend bundled tool dirs (so yt-dlp finds our bundled deno) plus Homebrew dirs
+    // (a GUI app's PATH lacks them) ahead of the inherited PATH.
+    let mut dirs = bundled_tool_dirs();
+    #[cfg(not(windows))]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(std::path::PathBuf::from));
     let path = std::env::join_paths(
-        ["/opt/homebrew/bin", "/usr/local/bin"].iter().map(std::path::PathBuf::from)
+        dirs.into_iter()
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
     ).unwrap_or_default();
     let mut cmd = tokio::process::Command::new(ytdlp);
-    cmd.args(["-J", "--no-warnings", "--no-playlist", "--ignore-config", "--"])
+    cmd.args(["-J", "--no-warnings", "--no-playlist", "--ignore-config"]);
+    // Explicitly point yt-dlp at our bundled dlman-deno (or system deno) so it solves
+    // YouTube's JS challenge even when bundled under the `dlman-deno` sidecar name.
+    if let Some(deno) = find_tool("deno") {
+        let mut rt = std::ffi::OsString::from("deno:");
+        rt.push(deno.as_os_str());
+        cmd.arg("--js-runtimes").arg(rt);
+    }
+    cmd.arg("--")
         .arg(url)
         .env("PATH", path)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| err("yt-dlp took too long"))??;
@@ -303,8 +334,12 @@ fn tiktok_from_ytdlp(j: &Value) -> Option<SocialVideo> {
         id: "tt-play".into(),
         label: best["height"].as_u64().map_or("Original".into(), |h| format!("{h}p · original")),
         size: best["filesize"].as_u64(),
+        can_convert_mp4: false,
+        convert_label: None,
         video_url: best["url"].as_str()?.to_string(),
         audio_url: None,
+        audio_ext: None,
+        aac_audio_url: None,
         ext: "mp4".into(),
         extract_audio: false,
     };
@@ -344,7 +379,11 @@ pub fn ytdlp_as_player(j: &Value) -> Value {
             "itag": itag,
             "url": f["url"],
             "mimeType": format!("{kind}/{}; codecs=\"{codecs}\"", f["ext"].as_str().unwrap_or("").replace("m4a", "mp4")),
+            "width": f["width"],
             "height": f["height"],
+            "fps": f["fps"],
+            "qualityLabel": if v != "none" { f["format_note"].clone() } else { Value::Null },
+            "dynamicRange": f["dynamic_range"],
             "contentLength": size.map(|n| n.to_string()),
             "bitrate": (f["tbr"].as_f64().unwrap_or(0.0) * 1000.0) as u64,
         });
@@ -362,9 +401,53 @@ struct YtStream<'a> {
     itag: u64,
     url: &'a str,
     mime: &'a str,
+    width: u64,
     height: u64,
+    fps: u64,
+    quality_label: Option<&'a str>,
+    hdr: bool,
     bytes: Option<u64>,
     bitrate: u64,
+}
+
+impl YtStream<'_> {
+    /// Standard quality tier (e.g. 4320, 2160, 1440, 1080) for sorting, grouping, and display.
+    /// Uses YouTube's own qualityLabel first so ultrawide 4K (3840x2026) and vertical 4K
+    /// (2160x3840) both resolve to 2160p instead of raw height.
+    fn res_p(&self) -> u64 {
+        if let Some(q) = self.quality_label {
+            if let Some(p) = q.split('p').next().filter(|s| !s.is_empty() && s.len() < q.len()) {
+                if let Ok(n) = p.parse::<u64>() {
+                    if n > 0 {
+                        return n;
+                    }
+                }
+            }
+        }
+        if self.width > 0 && self.height > 0 && self.height > self.width {
+            self.width
+        } else {
+            self.height
+        }
+    }
+
+    fn is_webm(&self) -> bool {
+        self.mime.starts_with("video/webm")
+    }
+
+    fn codec_name(&self) -> &'static str {
+        if self.mime.contains("avc1") {
+            "H.264"
+        } else if self.mime.contains("av01") {
+            "AV1"
+        } else if self.mime.contains("vp9") || self.mime.contains("vp09") {
+            "VP9"
+        } else if self.is_webm() {
+            "WebM"
+        } else {
+            "MP4"
+        }
+    }
 }
 
 fn yt_stream(f: &Value) -> Option<YtStream<'_>> {
@@ -372,18 +455,32 @@ fn yt_stream(f: &Value) -> Option<YtStream<'_>> {
     if f["audioTrack"]["audioIsDefault"] == Value::Bool(false) {
         return None;
     }
+    let mime = f["mimeType"].as_str()?;
+    let quality_label = f["qualityLabel"].as_str();
+    let hdr = quality_label.map_or(false, |q| q.contains("HDR"))
+        || f["dynamicRange"].as_str().map_or(false, |d| !d.is_empty() && !d.eq_ignore_ascii_case("SDR"))
+        || f["colorInfo"]["transferCharacteristics"]
+            .as_str()
+            .map_or(false, |t| t.contains("SMPTEST2084") || t.contains("ARIB_STD_B67"))
+        || mime.contains("vp9.2")
+        || mime.contains("vp09.02");
     Some(YtStream {
         itag: f["itag"].as_u64()?,
         url: f["url"].as_str()?, // (signatureCipher-only formats are skipped)
-        mime: f["mimeType"].as_str()?,
+        mime,
+        width: f["width"].as_u64().unwrap_or(0),
         height: f["height"].as_u64().unwrap_or(0),
+        fps: f["fps"].as_u64().or_else(|| f["fps"].as_f64().map(|n| n.round() as u64)).unwrap_or(0),
+        quality_label,
+        hdr,
         bytes: f["contentLength"].as_str().and_then(|s| s.parse().ok()),
         bitrate: f["bitrate"].as_u64().unwrap_or(0),
     })
 }
 
-/// The choices in a `player` response: each height up to 4K as MP4 video + the
-/// best AAC audio (merged after download), the muxed 360p MP4, and audio only.
+/// The choices in a `player` response: every available resolution (up to 4K/8K, SDR & HDR)
+/// in MP4 (H.264/AV1 + AAC) and WebM (VP9 + Opus, or MKV fallback), plus muxed single-file
+/// and audio-only tracks.
 pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
     let ps = &j["playabilityStatus"];
     if ps["status"] != "OK" {
@@ -402,51 +499,126 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
     };
     let (muxed, adaptive) = (list("formats"), list("adaptiveFormats"));
 
-    let audio = adaptive
+    let audio_mp4 = adaptive
         .iter()
         .filter(|s| s.mime.starts_with("audio/mp4"))
         .max_by_key(|s| s.bitrate);
+    let audio_webm = adaptive
+        .iter()
+        .filter(|s| s.mime.starts_with("audio/webm"))
+        .max_by_key(|s| s.bitrate);
+
     let mut out = Vec::new();
-    if let Some(a) = audio {
+    if audio_mp4.is_some() || audio_webm.is_some() {
         let mut videos: Vec<&YtStream> = adaptive
             .iter()
-            .filter(|s| s.mime.starts_with("video/mp4") && s.height > 0 && s.height <= 2160)
+            .filter(|s| {
+                (s.mime.starts_with("video/mp4") || s.mime.starts_with("video/webm")) && s.res_p() > 0
+            })
             .collect();
-        // Per height: H.264 first (plays everywhere), then AV1; higher bitrate wins a tie.
-        videos.sort_by_key(|s| (std::cmp::Reverse(s.height), !s.mime.contains("avc1"), std::cmp::Reverse(s.bitrate)));
-        videos.dedup_by_key(|s| s.height);
+        // Highest resolution first; per tier: SDR before HDR, MP4 before WebM, higher fps
+        // before codec preference (so H.264 30fps never hides AV1 60fps), H.264 before AV1,
+        // then higher bitrate.
+        videos.sort_by_key(|s| (
+            std::cmp::Reverse(s.res_p()),
+            s.hdr,
+            s.is_webm(),
+            std::cmp::Reverse(s.fps),
+            !s.mime.contains("avc1"),
+            std::cmp::Reverse(s.bitrate),
+        ));
+        videos.dedup_by_key(|s| (s.res_p(), s.hdr, s.is_webm()));
         for v in videos {
-            let codec = if v.mime.contains("avc1") { "H.264" } else if v.mime.contains("av01") { "AV1" } else { "MP4" };
+            let Some((a, ext, audio_ext)) = (if v.is_webm() {
+                audio_webm
+                    .map(|a| (a, "webm", "webm"))
+                    .or_else(|| audio_mp4.map(|a| (a, "mkv", "m4a")))
+            } else {
+                audio_mp4
+                    .map(|a| (a, "mp4", "m4a"))
+                    .or_else(|| audio_webm.map(|a| (a, "mkv", "webm")))
+            }) else {
+                continue;
+            };
+            let p = v.res_p();
+            let fps = if v.fps >= 48 { format!("{}", v.fps) } else { String::new() };
+            let hdr = if v.hdr { " HDR" } else { "" };
+            let tag = if p >= 4320 {
+                " (8K)"
+            } else if p >= 2160 {
+                " (4K)"
+            } else if p >= 1440 {
+                " (2K)"
+            } else {
+                ""
+            };
+            // Offer one-click Premiere-ready H.264 conversion on SDR non-H.264 streams only
+            // (HDR->8-bit yuv420p without tone mapping would wash out colors).
+            let can_convert_mp4 = !v.mime.contains("avc1") && !v.hdr;
+            let convert_label = can_convert_mp4.then(|| {
+                if ext == "mp4" { "→ H.264".into() } else { "→ MP4".into() }
+            });
             out.push(SocialFormat {
                 id: format!("yt-v{}", v.itag),
-                label: format!("{}p · {}", v.height, codec),
+                label: format!("{p}p{fps}{hdr}{tag} · {} · {}", v.codec_name(), ext.to_ascii_uppercase()),
                 size: v.bytes.zip(a.bytes).map(|(x, y)| x + y),
+                can_convert_mp4,
+                convert_label,
                 video_url: v.url.to_string(),
                 audio_url: Some(a.url.to_string()),
-                ext: "mp4".into(),
+                audio_ext: Some(audio_ext.into()),
+                aac_audio_url: audio_mp4.map(|aac| aac.url.to_string()),
+                ext: ext.into(),
                 extract_audio: false,
             });
         }
     }
-    if let Some(m) = muxed.iter().filter(|s| s.mime.starts_with("video/mp4")).max_by_key(|s| s.height) {
+    if let Some(m) = muxed
+        .iter()
+        .filter(|s| s.mime.starts_with("video/mp4") || s.mime.starts_with("video/webm"))
+        .max_by_key(|s| (s.mime.starts_with("video/mp4"), s.res_p(), s.bitrate))
+    {
         out.push(SocialFormat {
             id: format!("yt-m{}", m.itag),
-            label: format!("{}p · single file", m.height),
+            label: format!("{}p · single file", m.res_p()),
             size: m.bytes,
+            can_convert_mp4: false,
+            convert_label: None,
             video_url: m.url.to_string(),
             audio_url: None,
-            ext: "mp4".into(),
+            audio_ext: None,
+            aac_audio_url: None,
+            ext: if m.is_webm() { "webm" } else { "mp4" }.into(),
             extract_audio: false,
         });
     }
-    if let Some(a) = audio {
+    if let Some(a) = audio_mp4 {
         out.push(SocialFormat {
             id: format!("yt-a{}", a.itag),
             label: "Audio only · M4A".into(),
             size: a.bytes,
+            can_convert_mp4: false,
+            convert_label: None,
             video_url: a.url.to_string(),
             audio_url: None,
+            audio_ext: None,
+            aac_audio_url: None,
             ext: "m4a".into(),
+            extract_audio: false,
+        });
+    }
+    if let Some(a) = audio_webm {
+        out.push(SocialFormat {
+            id: format!("yt-a{}", a.itag),
+            label: "Audio only · Opus (WEBM)".into(),
+            size: a.bytes,
+            can_convert_mp4: false,
+            convert_label: None,
+            video_url: a.url.to_string(),
+            audio_url: None,
+            audio_ext: None,
+            aac_audio_url: None,
+            ext: "webm".into(),
             extract_audio: false,
         });
     }
@@ -564,7 +736,7 @@ async fn facebook(client: &reqwest::Client, url: &url::Url) -> Result<SocialVide
         let mut formats = Vec::new();
         for (id, label, u) in [("fb-hd", "HD", hd), ("fb-sd", "SD", sd)] {
             if let Some(u) = u {
-                formats.push(SocialFormat { id: id.into(), label: label.into(), size: None, video_url: u, audio_url: None, ext: "mp4".into(), extract_audio: false });
+                formats.push(SocialFormat { id: id.into(), label: label.into(), size: None, can_convert_mp4: false, convert_label: None, video_url: u, audio_url: None, audio_ext: None, aac_audio_url: None, ext: "mp4".into(), extract_audio: false });
             }
         }
         if let Some(small) = formats.last() {
@@ -643,8 +815,12 @@ async fn tiktok(client: &reqwest::Client, url: &url::Url) -> Result<SocialVideo,
             id: "tt-play".into(),
             label: height.map_or("Original".into(), |h| format!("{h}p · original")),
             size,
+            can_convert_mp4: false,
+            convert_label: None,
             video_url: play,
             audio_url: None,
+            audio_ext: None,
+            aac_audio_url: None,
             ext: "mp4".into(),
             extract_audio: false,
         };
@@ -723,13 +899,46 @@ pub async fn fetch_ranged(url: &str, dest: &std::path::Path) -> Result<(), Strin
     }
 }
 
-/// A tool on PATH or in the usual install places (a GUI app's PATH lacks Homebrew's).
+/// Directories where Tauri bundles sidecar binaries relative to the app executable.
+pub fn bundled_tool_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("bin"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = dir.parent() {
+                dirs.push(contents.join("Resources").join("bin"));
+            }
+        }
+    }
+    dirs
+}
+
+/// A tool bundled beside the app (`dlman-<name>` first to avoid Linux `/usr/bin` collisions),
+/// on PATH, or in the usual install places.
 pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
-    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let prefixed = if cfg!(windows) { format!("dlman-{name}.exe") } else { format!("dlman-{name}") };
+    let plain = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    for dir in bundled_tool_dirs() {
+        let p = dir.join(&prefixed);
+        if p.is_file() {
+            return Some(p);
+        }
+        let p = dir.join(&plain);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let extra: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    };
     std::env::split_paths(&path)
-        .chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(Into::into))
-        .map(|d: std::path::PathBuf| d.join(&exe))
+        .chain(extra.iter().map(std::path::PathBuf::from))
+        .map(|d| d.join(&plain))
         .find(|p| p.is_file())
 }
 
@@ -800,12 +1009,16 @@ mod tests {
             "streamingData": {
                 "formats": [{"itag": 18, "url": "https://a.googlevideo.com/18", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "contentLength": "100"}],
                 "adaptiveFormats": [
-                    {"itag": 399, "url": "https://a.googlevideo.com/399", "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"", "height": 1080, "contentLength": "30", "bitrate": 9},
-                    {"itag": 137, "url": "https://a.googlevideo.com/137", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "contentLength": "80", "bitrate": 5},
-                    {"itag": 401, "url": "https://a.googlevideo.com/401", "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"", "height": 2160, "contentLength": "240", "bitrate": 20},
-                    {"itag": 248, "url": "https://a.googlevideo.com/248", "mimeType": "video/webm; codecs=\"vp9\"", "height": 1080, "bitrate": 7},
+                    {"itag": 399, "url": "https://a.googlevideo.com/399", "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"", "height": 1080, "fps": 30, "contentLength": "30", "bitrate": 9},
+                    {"itag": 137, "url": "https://a.googlevideo.com/137", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "fps": 30, "contentLength": "80", "bitrate": 5},
+                    {"itag": 401, "url": "https://a.googlevideo.com/401", "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"", "height": 2160, "fps": 60, "qualityLabel": "2160p60", "contentLength": "240", "bitrate": 20},
+                    {"itag": 315, "url": "https://a.googlevideo.com/315", "mimeType": "video/webm; codecs=\"vp9\"", "width": 3840, "height": 2160, "fps": 60, "qualityLabel": "2160p60", "contentLength": "300", "bitrate": 25},
+                    {"itag": 337, "url": "https://a.googlevideo.com/337", "mimeType": "video/webm; codecs=\"vp9.2\"", "width": 3840, "height": 2160, "fps": 60, "qualityLabel": "2160p60 HDR", "contentLength": "320", "bitrate": 28},
+                    {"itag": 702, "url": "https://a.googlevideo.com/702", "mimeType": "video/mp4; codecs=\"av01.0.17M.10\"", "width": 7680, "height": 4320, "fps": 60, "qualityLabel": "4320p60 HDR", "contentLength": "900", "bitrate": 60},
+                    {"itag": 248, "url": "https://a.googlevideo.com/248", "mimeType": "video/webm; codecs=\"vp9\"", "height": 1080, "fps": 30, "contentLength": "60", "bitrate": 7},
                     {"itag": 140, "url": "https://a.googlevideo.com/140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "3", "bitrate": 128},
                     {"itag": 139, "url": "https://a.googlevideo.com/139", "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 48},
+                    {"itag": 251, "url": "https://a.googlevideo.com/251", "mimeType": "audio/webm; codecs=\"opus\"", "contentLength": "4", "bitrate": 160},
                     {"itag": 141, "url": "https://a.googlevideo.com/141", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 999, "audioTrack": {"audioIsDefault": false}},
                     {"itag": 136, "signatureCipher": "s=x", "mimeType": "video/mp4; codecs=\"avc1\"", "height": 720}
                 ]
@@ -813,14 +1026,59 @@ mod tests {
         });
         let v = youtube_formats(&j).unwrap();
         let ids: Vec<_> = v.formats.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["yt-v401", "yt-v137", "yt-m18", "yt-a140"]);
-        assert_eq!(v.formats[1].audio_url.as_deref(), Some("https://a.googlevideo.com/140"));
-        assert_eq!(v.formats[1].size, Some(83));
-        assert_eq!(v.formats[1].label, "1080p · H.264");
-        // yt-dlp's -J maps onto the same picker.
+        assert_eq!(ids, ["yt-v702", "yt-v401", "yt-v315", "yt-v337", "yt-v137", "yt-v248", "yt-m18", "yt-a140", "yt-a251"]);
+        // 8K HDR MP4 (HDR -> no SDR yuv420p conversion offered)
+        assert_eq!(v.formats[0].label, "4320p60 HDR (8K) · AV1 · MP4");
+        assert_eq!(v.formats[0].ext, "mp4");
+        assert_eq!(v.formats[0].audio_ext.as_deref(), Some("m4a"));
+        assert!(!v.formats[0].can_convert_mp4);
+        assert_eq!(v.formats[0].convert_label, None);
+        // 4K SDR AV1 MP4 -> offers "→ H.264"
+        assert!(v.formats[1].can_convert_mp4);
+        assert_eq!(v.formats[1].convert_label.as_deref(), Some("→ H.264"));
+        // 4K VP9 WebM pairs with Opus audio into .webm, keeps AAC URL for MP4 convert
+        assert_eq!(v.formats[2].label, "2160p60 (4K) · VP9 · WEBM");
+        assert_eq!(v.formats[2].ext, "webm");
+        assert_eq!(v.formats[2].audio_url.as_deref(), Some("https://a.googlevideo.com/251"));
+        assert_eq!(v.formats[2].aac_audio_url.as_deref(), Some("https://a.googlevideo.com/140"));
+        assert_eq!(v.formats[2].audio_ext.as_deref(), Some("webm"));
+        assert_eq!(v.formats[2].size, Some(304));
+        assert!(v.formats[2].can_convert_mp4);
+        assert_eq!(v.formats[2].convert_label.as_deref(), Some("→ MP4"));
+        // 4K HDR VP9 WebM -> no SDR conversion offered
+        assert_eq!(v.formats[3].label, "2160p60 HDR (4K) · VP9 · WEBM");
+        assert!(!v.formats[3].can_convert_mp4);
+        // 1080p MP4 prefers H.264 over AV1 (already H.264 -> no MP4 conversion needed)
+        assert_eq!(v.formats[4].label, "1080p · H.264 · MP4");
+        assert_eq!(v.formats[4].audio_url.as_deref(), Some("https://a.googlevideo.com/140"));
+        assert_eq!(v.formats[4].size, Some(83));
+        assert!(!v.formats[4].can_convert_mp4);
+        // 1080p VP9 WebM
+        assert_eq!(v.formats[5].label, "1080p · VP9 · WEBM");
+
+        // VP9-only 4K with only AAC audio falls back to MKV; portrait 4K (2160x3840) is kept.
+        let vp9_only = serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"title": "Portrait 4K", "isLive": false},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"itag": 313, "url": "https://a.googlevideo.com/313", "mimeType": "video/webm; codecs=\"vp9\"", "width": 2160, "height": 3840, "contentLength": "500", "bitrate": 20},
+                    {"itag": 140, "url": "https://a.googlevideo.com/140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "contentLength": "5", "bitrate": 128}
+                ]
+            }
+        });
+        let p4k = youtube_formats(&vp9_only).unwrap();
+        assert_eq!(p4k.formats[0].id, "yt-v313");
+        assert_eq!(p4k.formats[0].label, "2160p (4K) · VP9 · MKV");
+        assert_eq!(p4k.formats[0].ext, "mkv");
+        assert_eq!(p4k.formats[0].audio_ext.as_deref(), Some("m4a"));
+
+        // yt-dlp's -J maps onto the same picker (including 4K VP9, ultrawide qualityLabel, Opus).
         let y = serde_json::json!({"title": "Y", "formats": [
-            {"format_id": "137", "protocol": "https", "url": "https://a.googlevideo.com/137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "filesize": 80, "tbr": 277.0},
+            {"format_id": "315", "protocol": "https", "url": "https://a.googlevideo.com/315", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 3840, "height": 2026, "fps": 60, "format_note": "2160p60", "dynamic_range": "SDR", "filesize": 500, "tbr": 15000.0},
+            {"format_id": "137", "protocol": "https", "url": "https://a.googlevideo.com/137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "fps": 30, "format_note": "1080p", "dynamic_range": "SDR", "filesize": 80, "tbr": 277.0},
             {"format_id": "140", "protocol": "https", "url": "https://a.googlevideo.com/140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 3, "tbr": 129.0},
+            {"format_id": "251", "protocol": "https", "url": "https://a.googlevideo.com/251", "ext": "webm", "vcodec": "none", "acodec": "opus", "filesize": 4, "tbr": 160.0},
             {"format_id": "140-drc", "protocol": "https", "url": "https://a.googlevideo.com/drc", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 999.0},
             {"format_id": "140-1", "protocol": "https", "url": "https://a.googlevideo.com/dub", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 500.0, "format_note": "Español, medium"},
             {"format_id": "18", "protocol": "https", "url": "https://a.googlevideo.com/18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "filesize_approx": 100},
@@ -828,8 +1086,10 @@ mod tests {
         ]});
         let v = youtube_formats(&ytdlp_as_player(&y)).unwrap();
         let ids: Vec<_> = v.formats.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["yt-v137", "yt-m18", "yt-a140"]);
-        assert_eq!(v.formats[0].audio_url.as_deref(), Some("https://a.googlevideo.com/140"));
+        assert_eq!(ids, ["yt-v315", "yt-v137", "yt-m18", "yt-a140", "yt-a251"]);
+        assert_eq!(v.formats[0].label, "2160p60 (4K) · VP9 · WEBM");
+        assert_eq!(v.formats[0].audio_url.as_deref(), Some("https://a.googlevideo.com/251"));
+        assert_eq!(v.formats[1].audio_url.as_deref(), Some("https://a.googlevideo.com/140"));
         let bad = serde_json::json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you’re not a bot"}});
         assert!(youtube_formats(&bad).unwrap_err().to_string().contains("not a bot"));
     }

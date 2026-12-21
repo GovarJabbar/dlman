@@ -13,6 +13,11 @@
   "scripts": {
     "dev": "pnpm --filter @dlman/desktop tauri dev",
     "build": "pnpm --filter @dlman/desktop build",
+    "tools:fetch": "node scripts/fetch-tools.mjs",
+    "extensions:stage": "node scripts/stage-extensions.mjs",
+    "build:bundled": "node scripts/fetch-tools.mjs && node scripts/stage-extensions.mjs && pnpm --filter @dlman/desktop tauri build --config src-tauri/tauri.bundled.conf.json",
+    "build:macos:dmg": "node scripts/fetch-tools.mjs && node scripts/stage-extensions.mjs && pnpm --filter @dlman/desktop tauri build --bundles dmg,app --config src-tauri/tauri.bundled.conf.json",
+    "build:macos:all": "node scripts/fetch-tools.mjs --target aarch64-apple-darwin && node scripts/fetch-tools.mjs --target x86_64-apple-darwin && node scripts/stage-extensions.mjs && pnpm --filter @dlman/desktop tauri build --target aarch64-apple-darwin --bundles dmg,app --config src-tauri/tauri.bundled.conf.json && pnpm --filter @dlman/desktop tauri build --target x86_64-apple-darwin --bundles dmg,app --config src-tauri/tauri.bundled.conf.json",
     "preview": "pnpm --filter @dlman/desktop preview",
     "ext:dev": "pnpm --filter @dlman/extension dev",
     "ext:dev:firefox": "pnpm --filter @dlman/extension dev:firefox",

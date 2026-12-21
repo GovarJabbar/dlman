@@ -352,7 +352,7 @@ export class DlmanClient {
   }
 
   /** YouTube / Facebook / TikTok: list qualities, or download one (desktop resolves the page). */
-  async social(action: 'resolve' | 'download', body: { url: string; format_id?: string }): Promise<any> {
+  async social(action: 'resolve' | 'download', body: { url: string; format_id?: string; convert_to_mp4?: boolean }): Promise<any> {
     const response = await fetch(`${this.baseUrl}/api/social/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

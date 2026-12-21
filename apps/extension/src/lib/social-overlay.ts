@@ -16,6 +16,8 @@ interface SocialFormat {
   id: string;
   label: string;
   size?: number | null;
+  can_convert_mp4?: boolean;
+  convert_label?: string;
 }
 
 type Resolved = { success: true; video: { site: string; title: string; formats: SocialFormat[] } } | { success: false; error: string };
@@ -111,7 +113,14 @@ export class SocialOverlay {
     this.host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;display:none;pointer-events:none';
     const shadow = this.host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
-    style.textContent = shadowCSS() + '.pill{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}.dd{max-height:60vh;overflow:auto}.pill.up .dd{top:auto;bottom:calc(100% + 6px)}.dd-msg{padding:8px 12px;font-size:11.5px;color:#bbb;max-width:280px;white-space:normal}';
+    style.textContent =
+      shadowCSS() +
+      '.pill{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}' +
+      '.dd{max-height:60vh;overflow:auto}.pill.up .dd{top:auto;bottom:calc(100% + 6px)}' +
+      '.dd-msg{padding:8px 12px;font-size:11.5px;color:#bbb;max-width:280px;white-space:normal}' +
+      '.dd-right{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}' +
+      '.dd-mp4{padding:2px 6px;border-radius:4px;font-size:10px;font-weight:700;letter-spacing:.02em;background:rgba(59,130,246,.22);color:#93c5fd;border:1px solid rgba(59,130,246,.42);cursor:pointer;transition:background .12s,color .12s,border-color .12s}' +
+      '.dd-mp4:hover{background:#2563eb;color:#fff;border-color:#60a5fa}';
     shadow.appendChild(style);
 
     this.pill = document.createElement('div');
@@ -264,24 +273,63 @@ export class SocialOverlay {
       lbl.className = 'dd-lbl';
       lbl.textContent = f.label;
       item.appendChild(lbl);
+
+      const startDownload = async (convertToMp4: boolean) => {
+        this.close();
+        const r = await send<{ success: boolean; error?: string; filename?: string }>({
+          type: 'social-download',
+          url: link,
+          format_id: f.id,
+          convert_to_mp4: convertToMp4,
+        }).catch((err): { success: boolean; error?: string; filename?: string } => ({ success: false, error: String(err) }));
+        if (r.success) {
+          const name = r.filename || res.video.title;
+          this.onToast(
+            'Sent to DLMan',
+            convertToMp4 ? `${name} (converting to MP4 H.264)` : name,
+          );
+        } else {
+          this.onToast('DLMan could not download it', r.error || 'Unknown error');
+        }
+      };
+
+      const right = document.createElement('span');
+      right.className = 'dd-right';
       if (f.size) {
         const meta = document.createElement('span');
         meta.className = 'dd-meta';
         meta.textContent = fmtSize(f.size);
-        item.appendChild(meta);
+        right.appendChild(meta);
       }
-      const go = async (e: Event) => {
+      if (f.can_convert_mp4) {
+        const mp4Btn = document.createElement('button');
+        mp4Btn.type = 'button';
+        mp4Btn.className = 'dd-mp4';
+        mp4Btn.textContent = f.convert_label || '→ MP4';
+        mp4Btn.title = 'Download & convert to Premiere-ready H.264 MP4';
+        const triggerConvert = (e: Event) => {
+          e.stopPropagation();
+          e.preventDefault();
+          startDownload(true);
+        };
+        mp4Btn.addEventListener('click', triggerConvert);
+        mp4Btn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') triggerConvert(e);
+        });
+        right.appendChild(mp4Btn);
+      }
+      if (right.childNodes.length) item.appendChild(right);
+
+      const go = (e: Event) => {
         e.stopPropagation();
         e.preventDefault();
-        this.close();
-        const r = await send<{ success: boolean; error?: string; filename?: string }>({
-          type: 'social-download', url: link, format_id: f.id,
-        }).catch((err): { success: boolean; error?: string; filename?: string } => ({ success: false, error: String(err) }));
-        if (r.success) this.onToast('Sent to DLMan', r.filename || res.video.title);
-        else this.onToast('DLMan could not download it', r.error || 'Unknown error');
+        startDownload(false);
       };
       item.addEventListener('click', go);
-      item.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && go(e));
+      item.addEventListener('keydown', (e) => {
+        if (e.target !== item) return;
+        if (e.key === 'Enter' || e.key === ' ') go(e);
+      });
       dd.appendChild(item);
     }
     (dd.querySelector('.dd-item') as HTMLElement | null)?.focus();

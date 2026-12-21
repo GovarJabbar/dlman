@@ -14,12 +14,16 @@ export function Footer() {
       
       if (!opened) {
         // Fallback: Show helpful message
-        browser.notifications.create({
-          type: 'basic',
-          iconUrl: 'icon/128.png',
-          title: 'Open DLMan',
-          message: 'Please open the DLMan app from your Applications folder',
-        });
+        try {
+          browser.notifications?.create?.({
+            type: 'basic',
+            iconUrl: 'icon/128.png',
+            title: 'Open DLMan',
+            message: 'Please open the DLMan app from your Applications folder',
+          });
+        } catch {
+          // Safari Web Extensions do not support browser.notifications
+        }
       }
     } finally {
       setIsOpening(false);

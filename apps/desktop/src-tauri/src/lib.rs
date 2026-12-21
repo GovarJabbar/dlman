@@ -144,6 +144,8 @@ pub fn run() {
             commands::file_exists,
             commands::execute_post_action,
             commands::move_download_file,
+            commands::convert_download_to_mp4,
+            commands::install_local_extension,
             // Window commands
             commands::show_add_download_popup,
             // Dev commands

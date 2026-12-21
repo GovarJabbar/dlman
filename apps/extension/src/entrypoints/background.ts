@@ -12,6 +12,15 @@ export default defineBackground(() => {
   // Compat shim: browser.action (MV3) vs browser.browserAction (Firefox MV2)
   const actionApi = browser.action ?? (browser as any).browserAction;
 
+  // Safe notification helper (Safari Web Extensions do not implement browser.notifications)
+  function safeNotify(options: { type: 'basic'; iconUrl: string; title: string; message: string }) {
+    try {
+      browser.notifications?.create?.(options);
+    } catch {
+      // Ignore on browsers without notifications API
+    }
+  }
+
   let currentSettings: ExtensionSettings | null = null;
   let connectionStatus: 'connected' | 'disconnected' | 'connecting' = 'disconnected';
 
@@ -67,6 +76,7 @@ export default defineBackground(() => {
   // ============================================================================
 
   function setupReconnectAlarm() {
+    if (!browser.alarms?.create || !browser.alarms?.onAlarm) return;
     // Create alarm that fires every 30 seconds
     browser.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
 
@@ -160,47 +170,56 @@ export default defineBackground(() => {
   // ============================================================================
 
   async function setupContextMenus() {
-    await browser.contextMenus.removeAll();
+    if (!browser.contextMenus?.create) return;
+    try {
+      await browser.contextMenus.removeAll();
+    } catch {
+      // Ignore if removeAll is unavailable
+    }
 
-    browser.contextMenus.create({
-      id: 'download-with-dlman',
-      title: 'Download with DLMan',
-      contexts: ['link', 'video', 'audio', 'image'],
-    });
-
-    // "Download Video" — appears when right-clicking near a video
-    browser.contextMenus.create({
-      id: 'download-video-dlman',
-      title: 'Download Video with DLMan',
-      contexts: ['video', 'page'],
-    });
-
-    browser.contextMenus.create({
-      id: 'download-selected-links',
-      title: 'Download selected links with DLMan',
-      contexts: ['selection'],
-    });
-
-    browser.contextMenus.create({
-      id: 'download-all-links',
-      title: 'Download all links with DLMan',
-      contexts: ['page'],
-    });
-
-    browser.contextMenus.create({
-      id: 'separator-1',
-      type: 'separator',
-      contexts: ['page', 'link', 'selection'],
-    });
-
-    browser.contextMenus.create({
-      id: 'toggle-site',
-      title: 'Disable DLMan on this site',
-      contexts: ['page', 'link'],
-    });
+    const items: Array<Parameters<typeof browser.contextMenus.create>[0]> = [
+      {
+        id: 'download-with-dlman',
+        title: 'Download with DLMan',
+        contexts: ['link', 'video', 'audio', 'image'],
+      },
+      // "Download Video" — appears when right-clicking near a video
+      {
+        id: 'download-video-dlman',
+        title: 'Download Video with DLMan',
+        contexts: ['video', 'page'],
+      },
+      {
+        id: 'download-selected-links',
+        title: 'Download selected links with DLMan',
+        contexts: ['selection'],
+      },
+      {
+        id: 'download-all-links',
+        title: 'Download all links with DLMan',
+        contexts: ['page'],
+      },
+      {
+        id: 'separator-1',
+        type: 'separator',
+        contexts: ['page', 'link', 'selection'],
+      },
+      {
+        id: 'toggle-site',
+        title: 'Disable DLMan on this site',
+        contexts: ['page', 'link'],
+      },
+    ];
+    for (const item of items) {
+      try {
+        browser.contextMenus.create(item);
+      } catch {
+        // Ignore unsupported context types (e.g. Safari)
+      }
+    }
   }
 
-  browser.contextMenus.onClicked.addListener(async (info, tab) => {
+  browser.contextMenus?.onClicked?.addListener(async (info, tab) => {
     switch (info.menuItemId) {
       case 'download-with-dlman':
         if (info.linkUrl) {
@@ -268,7 +287,7 @@ export default defineBackground(() => {
             const response = await browser.tabs.sendMessage(tab.id, { type: 'get-selected-links' }) as { links?: string[] };
             const links = response?.links || [];
             if (links.length === 0) {
-              browser.notifications.create({
+              safeNotify({
                 type: 'basic',
                 iconUrl: 'icon/128.png',
                 title: 'DLMan',
@@ -300,7 +319,7 @@ export default defineBackground(() => {
             const isNowDisabled = await disabledSitesStorage.toggle(hostname);
 
             if (currentSettings?.showNotifications) {
-              browser.notifications.create({
+              safeNotify({
                 type: 'basic',
                 iconUrl: 'icon/128.png',
                 title: 'DLMan',
@@ -362,6 +381,8 @@ export default defineBackground(() => {
   }
 
   function setupDownloadInterception() {
+    // Safari Web Extensions do not expose browser.downloads; skip gracefully.
+    if (!browser.downloads?.onCreated) return;
     browser.downloads.onCreated.addListener(async (downloadItem) => {
       if (!currentSettings?.enabled || !currentSettings?.autoIntercept) {
         return;
@@ -393,7 +414,7 @@ export default defineBackground(() => {
           console.log('[DLMan] App not running, using browser download');
           return;
         }
-        browser.notifications.create({
+        safeNotify({
           type: 'basic',
           iconUrl: 'icon/128.png',
           title: 'DLMan Not Running',
@@ -503,7 +524,7 @@ export default defineBackground(() => {
 
     // Strategy 1: URL pattern matching (fires before request is made)
     try {
-      browser.webRequest.onBeforeRequest.addListener(
+      browser.webRequest?.onBeforeRequest?.addListener(
         (details) => {
           if (details.tabId < 0) return;
           const url = details.url;
@@ -531,7 +552,7 @@ export default defineBackground(() => {
 
     // Strategy 2: Response Content-Type matching (catches API-served manifests)
     try {
-      browser.webRequest.onHeadersReceived.addListener(
+      browser.webRequest?.onHeadersReceived?.addListener(
         (details) => {
           if (details.tabId < 0) return;
           if (!details.responseHeaders) return;
@@ -598,6 +619,7 @@ export default defineBackground(() => {
    * Returns `name1=value1; name2=value2` string, or undefined if no cookies.
    */
   async function getCookiesForUrl(url: string): Promise<string | undefined> {
+    if (!browser.cookies?.getAll) return undefined;
     try {
       const cookies = await browser.cookies.getAll({ url });
       if (!cookies || cookies.length === 0) return undefined;
@@ -620,11 +642,11 @@ export default defineBackground(() => {
     // Check if DLMan is available
     const isAvailable = await client.ping();
     if (!isAvailable) {
-      if (currentSettings?.fallbackToBrowser) {
+      if (currentSettings?.fallbackToBrowser && browser.downloads?.download) {
         browser.downloads.download({ url });
         return;
       }
-      browser.notifications.create({
+      safeNotify({
         type: 'basic',
         iconUrl: 'icon/128.png',
         title: 'DLMan Not Running',
@@ -666,7 +688,7 @@ export default defineBackground(() => {
       });
 
       if (!result.success) {
-        browser.notifications.create({
+        safeNotify({
           type: 'basic',
           iconUrl: 'icon/128.png',
           title: 'DLMan Error',
@@ -685,7 +707,7 @@ export default defineBackground(() => {
     });
 
     if (!result.success) {
-      browser.notifications.create({
+      safeNotify({
         type: 'basic',
         iconUrl: 'icon/128.png',
         title: 'DLMan Error',
@@ -702,14 +724,14 @@ export default defineBackground(() => {
 
     const isAvailable = await client.ping();
     if (!isAvailable) {
-      if (currentSettings?.fallbackToBrowser) {
+      if (currentSettings?.fallbackToBrowser && browser.downloads?.download) {
         // Fallback: download each one via browser
         for (const url of urls) {
           browser.downloads.download({ url });
         }
         return;
       }
-      browser.notifications.create({
+      safeNotify({
         type: 'basic',
         iconUrl: 'icon/128.png',
         title: 'DLMan Not Running',
@@ -721,7 +743,7 @@ export default defineBackground(() => {
     const result = await client.showBatchDialog({ urls, referrer });
 
     if (!result.success) {
-      browser.notifications.create({
+      safeNotify({
         type: 'basic',
         iconUrl: 'icon/128.png',
         title: 'DLMan Error',
@@ -770,6 +792,7 @@ export default defineBackground(() => {
     media?: DetectedMedia;
     request?: MediaDownloadRequest;
     format_id?: string;
+    convert_to_mp4?: boolean;
   }
 
   browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -876,7 +899,7 @@ export default defineBackground(() => {
             const client = getDlmanClient({ port: currentSettings?.port || 7899 });
             sendResponse(await client.social(
               msg.type === 'social-resolve' ? 'resolve' : 'download',
-              { url: msg.url || '', format_id: msg.format_id },
+              { url: msg.url || '', format_id: msg.format_id, convert_to_mp4: msg.convert_to_mp4 },
             ));
           } catch (error) {
             const m = (error as Error).message;

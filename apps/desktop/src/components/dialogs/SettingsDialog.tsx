@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
 import { open } from '@tauri-apps/plugin-dialog';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
 import {
@@ -17,7 +18,6 @@ import {
   RotateCcw,
   Bell,
   Tag,
-  ExternalLink,
   Chrome,
   RefreshCw,
   Download,
@@ -32,6 +32,10 @@ import {
   Languages,
   Type,
   HardDrive,
+  Copy,
+  Compass,
+  PlayCircle,
+  Scale,
 } from 'lucide-react';
 
 import {
@@ -980,54 +984,222 @@ export function SettingsDialog() {
                 {t('settings.browserExtensionsDesc')}
               </p>
 
-              <div className="grid gap-4">
-                {/* Chrome Extension */}
-                <div className="flex items-center justify-between p-4 border rounded-lg">
-                  <div className="flex items-center gap-3">
-                    <div className="h-10 w-10 rounded-lg bg-gradient-to-br from-blue-500 to-green-500 flex items-center justify-center">
-                      <Chrome className="h-5 w-5 text-white" />
+              <div className="p-2.5 px-3 rounded-lg bg-muted/60 border text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">All-in-one local bundle:</span>{' '}
+                Chrome, Firefox &amp; Safari extensions plus <code className="px-1 rounded bg-background">yt-dlp</code>,{' '}
+                <code className="px-1 rounded bg-background">ffmpeg</code>, and <code className="px-1 rounded bg-background">deno</code> are included offline — no store needed.
+              </div>
+
+              <div className="grid gap-3">
+                {/* Chrome / Edge / Brave Extension */}
+                <div className="p-4 border rounded-lg space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-blue-500 to-green-500 flex items-center justify-center">
+                        <Chrome className="h-5 w-5 text-white" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-medium leading-tight">{t('settings.chromeTitle')}</p>
+                        <p className="text-xs text-muted-foreground">{t('settings.chromeDesc')}</p>
+                      </div>
                     </div>
-                    <div>
-                      <p className="font-medium">{t('settings.chromeTitle')}</p>
-                      <p className="text-xs text-muted-foreground">{t('settings.chromeDesc')}</p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            const dest = await invoke<string>('install_local_extension', { browser: 'chrome' });
+                            toast.success('Chrome extension folder ready', {
+                              description: `Open chrome://extensions → Developer mode → Load unpacked → ${dest}`,
+                            });
+                          } catch (err) {
+                            toast.error(String(err));
+                          }
+                        }}
+                      >
+                        <FolderOpen className="h-4 w-4 mr-2" />
+                        Open Folder
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText('chrome://extensions');
+                            toast.success('Copied chrome://extensions — paste it into Chrome address bar');
+                          } catch {
+                            toast.info('Type chrome://extensions in Chrome address bar');
+                          }
+                        }}
+                        title="Copy chrome://extensions URL"
+                      >
+                        <Copy className="h-3.5 w-3.5 mr-1.5" />
+                        Copy URL
+                      </Button>
                     </div>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      openUrl('https://github.com/novincode/dlman/releases/latest');
-                    }}
-                  >
-                    <ExternalLink className="h-4 w-4 mr-2" />
-                    {t('settings.download')}
-                  </Button>
+                  <ol className="text-xs text-muted-foreground list-decimal pl-5 space-y-0.5">
+                    <li>Click <strong>Open Folder</strong> (opens <code className="px-1 rounded bg-muted">DLMan-Extension-Chrome</code>).</li>
+                    <li>Paste <code className="px-1 rounded bg-muted">chrome://extensions</code> into Chrome/Brave/Edge and turn on <strong>Developer mode</strong>.</li>
+                    <li>Click <strong>Load unpacked</strong> and select the opened folder (persists across restarts).</li>
+                  </ol>
                 </div>
 
                 {/* Firefox Extension */}
-                <div className="flex items-center justify-between p-4 border rounded-lg">
-                  <div className="flex items-center gap-3">
-                    <div className="h-10 w-10 rounded-lg bg-gradient-to-br from-orange-500 to-red-500 flex items-center justify-center">
-                      <svg className="h-5 w-5 text-white" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
-                      </svg>
+                <div className="p-4 border rounded-lg space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-orange-500 to-red-500 flex items-center justify-center">
+                        <svg className="h-5 w-5 text-white" viewBox="0 0 24 24" fill="currentColor">
+                          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
+                        </svg>
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-medium leading-tight">{t('settings.firefoxTitle')}</p>
+                        <p className="text-xs text-muted-foreground">{t('settings.firefoxDesc')}</p>
+                      </div>
                     </div>
-                    <div>
-                      <p className="font-medium">{t('settings.firefoxTitle')}</p>
-                      <p className="text-xs text-muted-foreground">{t('settings.firefoxDesc')}</p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            const dest = await invoke<string>('install_local_extension', { browser: 'firefox' });
+                            toast.success('Firefox extension folder ready', {
+                              description: `Open about:debugging → Load Temporary Add-on → ${dest}/manifest.json`,
+                            });
+                          } catch (err) {
+                            toast.error(String(err));
+                          }
+                        }}
+                      >
+                        <FolderOpen className="h-4 w-4 mr-2" />
+                        Open Folder
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText('about:debugging#/runtime/this-firefox');
+                            toast.success('Copied about:debugging URL — paste it into Firefox');
+                          } catch {
+                            toast.info('Type about:debugging#/runtime/this-firefox in Firefox');
+                          }
+                        }}
+                        title="Copy about:debugging#/runtime/this-firefox URL"
+                      >
+                        <Copy className="h-3.5 w-3.5 mr-1.5" />
+                        Copy URL
+                      </Button>
                     </div>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      openUrl('https://github.com/novincode/dlman/releases/latest');
-                    }}
-                  >
-                    <ExternalLink className="h-4 w-4 mr-2" />
-                    {t('settings.download')}
-                  </Button>
+                  <ol className="text-xs text-muted-foreground list-decimal pl-5 space-y-0.5">
+                    <li>Click <strong>Open Folder</strong> (contains <code className="px-1 rounded bg-muted">manifest.json</code> and <code className="px-1 rounded bg-muted">dlman-firefox.xpi</code>).</li>
+                    <li>Paste <code className="px-1 rounded bg-muted">about:debugging#/runtime/this-firefox</code>, click <strong>Load Temporary Add-on…</strong> and pick <code className="px-1 rounded bg-muted">manifest.json</code> <em>(temporary on release Firefox until restart)</em>.</li>
+                    <li>For permanent unsigned install on <strong>Firefox Developer Edition / ESR</strong>: set <code className="px-1 rounded bg-muted">xpinstall.signatures.required = false</code> in <code className="px-1 rounded bg-muted">about:config</code> and drag <code className="px-1 rounded bg-muted">dlman-firefox.xpi</code> into Firefox.</li>
+                  </ol>
                 </div>
+
+                {/* Safari Extension (macOS) */}
+                {navigator.userAgent.includes('Mac') && (
+                  <div className="p-4 border rounded-lg space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="h-10 w-10 shrink-0 rounded-lg bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center">
+                          <Compass className="h-5 w-5 text-white" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-medium leading-tight">Safari (macOS)</p>
+                          <p className="text-xs text-muted-foreground">Native Safari Web Extension (macOS 12+)</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Button
+                          variant="default"
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              const dest = await invoke<string>('install_local_extension', { browser: 'safari' });
+                              toast.success('DLMan for Safari installed & opened', {
+                                description: `Installed at ${dest}. Enable it in Safari → Settings → Extensions.`,
+                              });
+                            } catch (err) {
+                              toast.error(String(err));
+                            }
+                          }}
+                        >
+                          <Compass className="h-4 w-4 mr-2" />
+                          Enable in Safari
+                        </Button>
+                      </div>
+                    </div>
+                    <ol className="text-xs text-muted-foreground list-decimal pl-5 space-y-0.5">
+                      <li>Click <strong>Enable in Safari</strong> (registers <code className="px-1 rounded bg-muted">DLMan for Safari.app</code> and opens Safari Extensions).</li>
+                      <li>In <strong>Safari → Settings → Advanced</strong>, enable <strong>Show features for web developers</strong>, then check <strong>Safari → Settings → Developer → Allow unsigned extensions</strong> <em>(unsigned dev builds reset when Safari quits; Developer ID signed builds persist)</em>.</li>
+                      <li>In <strong>Safari → Settings → Extensions</strong>, tick <strong>DLMan - Download Manager</strong> and grant website access.</li>
+                    </ol>
+                  </div>
+                )}
+              </div>
+
+              {/* Embedded offline video guide */}
+              <div className="border rounded-lg overflow-hidden bg-muted/30">
+                <div className="px-4 py-2.5 border-b flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-medium">
+                    <PlayCircle className="h-4 w-4 text-primary" />
+                    Quick Video Walkthrough — Installing the Extension (Chrome · Firefox · Safari)
+                  </div>
+                  <span className="text-[11px] text-muted-foreground">Offline · click fullscreen for HD</span>
+                </div>
+                <div className="bg-black">
+                  <video
+                    src="/guides/extension-setup.mp4"
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="w-full max-h-[260px] object-contain"
+                  />
+                </div>
+              </div>
+
+              {/* Third-party open-source licenses */}
+              <div className="p-3 rounded-lg border bg-muted/30 text-xs text-muted-foreground space-y-1">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <Scale className="h-3.5 w-3.5" />
+                  Bundled Open-Source Notices (THIRD_PARTY_LICENSES.txt)
+                </div>
+                <p>
+                  DLMan (MIT, © Novin Code) · <code className="px-1 rounded bg-muted">yt-dlp 2026.12.12</code> (Unlicense; standalone binary GPLv3+) ·{' '}
+                  <code className="px-1 rounded bg-muted">deno v2.9.9</code> (MIT) ·{' '}
+                  <code className="px-1 rounded bg-muted">FFmpeg 9.1</code> (redistributable GPL v3, no nonfree; source:{' '}
+                  <button
+                    type="button"
+                    className="underline hover:text-foreground"
+                    onClick={() => openUrl('https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz')}
+                  >
+                    ffmpeg-9.1.tar.xz
+                  </button>
+                  {' · '}
+                  <button
+                    type="button"
+                    className="underline hover:text-foreground"
+                    onClick={() => openUrl('https://github.com/BtbN/FFmpeg-Builds')}
+                  >
+                    BtbN
+                  </button>
+                  {' / '}
+                  <button
+                    type="button"
+                    className="underline hover:text-foreground"
+                    onClick={() => openUrl('https://ffmpeg.martin-riedl.de/')}
+                  >
+                    martin-riedl.de
+                  </button>
+                  ).
+                </p>
               </div>
             </div>
 

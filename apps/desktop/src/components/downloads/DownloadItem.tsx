@@ -24,6 +24,7 @@ import {
   Gauge,
   Zap,
   CheckSquare,
+  Film,
 } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
@@ -227,6 +228,34 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
     }
   }, [download.destination, download.filename, download.status, t]);
 
+  const isVideoFile = /\.(webm|mkv|mp4|mov|avi|flv|ts|m4v)$/i.test(download.filename);
+  const [isConverting, setIsConverting] = useState(false);
+
+  const handleConvertToMp4 = useCallback(async (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!isTauri() || download.status !== "completed" || isConverting) return;
+    setIsConverting(true);
+    const toastId = toast.loading(`Converting ${download.filename} to MP4 (H.264)…`);
+    try {
+      const outPath = await invoke<string>("convert_download_to_mp4", { id: download.id });
+      const outName = outPath.split(/[\\/]/).pop() || outPath;
+      toast.success(`Saved ${outName}`, {
+        id: toastId,
+        action: {
+          label: "Show",
+          onClick: () => {
+            invoke("show_in_folder", { path: outPath }).catch(() => {});
+          },
+        },
+      });
+    } catch (err) {
+      console.error("Convert to MP4 failed:", err);
+      toast.error(`Convert to MP4 failed: ${String(err)}`, { id: toastId });
+    } finally {
+      setIsConverting(false);
+    }
+  }, [download.id, download.filename, download.status, isConverting]);
+
   const handleShowInfo = useCallback((e?: React.MouseEvent) => {
     e?.stopPropagation();
     setShowInfoDialog(true);
@@ -385,6 +414,16 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
               <FolderOpen className="h-4 w-4 mr-2" />
               {t('categories.openFolder')}
             </MenuItem>
+            {isVideoFile && (
+              <MenuItem onClick={handleConvertToMp4} disabled={isConverting}>
+                <Film className="h-4 w-4 mr-2" />
+                {isConverting
+                  ? "Converting to H.264 MP4…"
+                  : /\.mp4$/i.test(download.filename)
+                    ? "Re-encode to H.264 MP4"
+                    : "Convert to MP4 (H.264)"}
+              </MenuItem>
+            )}
             <MenuSeparator />
           </>
         )}

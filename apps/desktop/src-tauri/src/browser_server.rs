@@ -639,6 +639,8 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
 pub struct SocialRequest {
     pub url: String,
     pub format_id: Option<String>,
+    #[serde(default)]
+    pub convert_to_mp4: bool,
 }
 
 /// These start downloads without a dialog, so only the extension may call them:
@@ -647,7 +649,11 @@ fn from_extension(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .map_or(false, |o| o.starts_with("chrome-extension://") || o.starts_with("moz-extension://"))
+        .map_or(false, |o| {
+            o.starts_with("chrome-extension://")
+                || o.starts_with("moz-extension://")
+                || o.starts_with("safari-web-extension://")
+        })
 }
 
 fn social_error(status: axum::http::StatusCode, msg: String) -> axum::response::Response {
@@ -682,7 +688,7 @@ async fn handle_social_download(
     };
     let core = state.read().await.core.clone();
     let dest = core.get_settings().await.default_download_path;
-    match core.add_social_download(&req.url, &format_id, dest, uuid::Uuid::nil()).await {
+    match core.add_social_download(&req.url, &format_id, dest, uuid::Uuid::nil(), req.convert_to_mp4).await {
         Ok(ds) => axum::Json(serde_json::json!({
             "success": true,
             "filename": ds.first().map(|d| d.filename.clone()),
