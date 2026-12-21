@@ -63,4 +63,5 @@ dlman-types = { path = "crates/dlman-types" }
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+# Keep symbols unstripped so Tauri v2's updater can patch `__TAURI_BUNDLE_TYPE` on Linux.
+strip = false

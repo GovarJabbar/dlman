@@ -131,10 +131,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-14
             target: x86_64-apple-darwin
             args: '--target x86_64-apple-darwin'
-          - platform: macos-latest
+          - platform: macos-15
             target: aarch64-apple-darwin
             args: '--target aarch64-apple-darwin'
           - platform: ubuntu-22.04
@@ -183,7 +183,7 @@ jobs:
           workspaces: '. -> target'
 
       - name: Install Rust target (macOS cross-compile)
-        if: matrix.platform == 'macos-latest'
+        if: runner.os == 'macOS'
         run: rustup target add ${{ matrix.target }}
 
       - name: Install dependencies (Ubuntu)
@@ -240,6 +240,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VITE_GITHUB_REPO: ${{ github.repository }}
+          NO_STRIP: true
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           projectPath: apps/desktop
