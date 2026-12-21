@@ -1,17 +1,17 @@
 /**
- * Version management and update checking utilities
- * 
- * This module provides:
- * - Getting the current app version from Tauri
- * - Checking GitHub for new releases
- * - Comparing versions
+ * Version management, GitHub Releases check, and Tauri v2 in-app auto-updater.
  */
 
 import { getVersion as getTauriVersion, getName as getTauriName } from '@tauri-apps/api/app';
+import { check as checkNativeUpdater, type Update } from '@tauri-apps/plugin-updater';
+import { relaunch } from '@tauri-apps/plugin-process';
 
-const GITHUB_REPO = 'novincode/dlman';
+const GITHUB_REPO =
+  (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GITHUB_REPO) ||
+  'GovarJabbar/dlman';
 const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const GITHUB_RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
 
 export interface VersionInfo {
   current: string;
@@ -25,27 +25,32 @@ export interface UpdateInfo {
   releaseUrl: string;
   releaseNotes?: string;
   publishedAt?: string;
+  /** True when Tauri's signed updater can download, install, and relaunch in-app. */
+  canAutoInstall?: boolean;
 }
 
-// Cache for version info
-let cachedVersion: VersionInfo | null = null;
+export interface UpdateProgressEvent {
+  stage: 'downloading' | 'installing' | 'restarting';
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+}
 
-/**
- * Get the current app version from Tauri
- * Falls back to a default if not in Tauri context
- */
+let cachedVersion: VersionInfo | null = null;
+let pendingNativeUpdate: Update | null = null;
+
+function isTauriContext(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+}
+
 export async function getAppVersion(): Promise<VersionInfo> {
   if (cachedVersion) {
     return cachedVersion;
   }
 
   try {
-    // Check if we're in Tauri context
-    if (typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__) {
-      const [version, name] = await Promise.all([
-        getTauriVersion(),
-        getTauriName()
-      ]);
+    if (isTauriContext()) {
+      const [version, name] = await Promise.all([getTauriVersion(), getTauriName()]);
       cachedVersion = { current: version, appName: name };
       return cachedVersion;
     }
@@ -53,19 +58,13 @@ export async function getAppVersion(): Promise<VersionInfo> {
     console.warn('Failed to get version from Tauri:', err);
   }
 
-  // Fallback for development/browser mode
-  cachedVersion = { current: '1.3.1', appName: 'DLMan' };
+  cachedVersion = { current: '1.12.1', appName: 'DLMan' };
   return cachedVersion;
 }
 
 /**
  * Compare two semantic versions (pre-release aware).
  * Returns: 1 if v1 > v2, -1 if v1 < v2, 0 if equal.
- *
- * Handles pre-release suffixes per semver: a version with a pre-release
- * (1.10.0-beta.1) is LOWER than its release (1.10.0). This keeps update
- * notifications correct for beta testers — once stable ships they're told to
- * upgrade, and they're never nagged to "update" to an older stable build.
  */
 export function compareVersions(v1: string, v2: string): number {
   const parse = (v: string) => {
@@ -85,7 +84,6 @@ export function compareVersions(v1: string, v2: string): number {
     if (p1 < p2) return -1;
   }
 
-  // Equal cores: a release outranks a pre-release; otherwise compare suffixes.
   if (!a.pre && b.pre) return 1;
   if (a.pre && !b.pre) return -1;
   if (a.pre > b.pre) return 1;
@@ -94,28 +92,60 @@ export function compareVersions(v1: string, v2: string): number {
 }
 
 /**
- * Check GitHub for new releases
- * Returns update info including whether an update is available
+ * Check for updates:
+ * 1. In Tauri desktop, query the signed GitHub Release `latest.json` endpoint via
+ *    `tauri-plugin-updater` for 1-click in-app auto-updates.
+ * 2. Fall back to the GitHub Releases REST API so users are still notified if a
+ *    release has no updater manifest yet.
  */
 export async function checkForUpdates(): Promise<UpdateInfo> {
   const { current } = await getAppVersion();
+  pendingNativeUpdate = null;
+
+  if (isTauriContext()) {
+    try {
+      const nativeUpdate = await checkNativeUpdater();
+      if (nativeUpdate) {
+        pendingNativeUpdate = nativeUpdate;
+        const latestVersion = nativeUpdate.version.replace(/^v/, '');
+        return {
+          hasUpdate: true,
+          latestVersion,
+          currentVersion: current,
+          releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v${latestVersion}`,
+          releaseNotes: nativeUpdate.body || undefined,
+          publishedAt: nativeUpdate.date || undefined,
+          canAutoInstall: true,
+        };
+      }
+      return {
+        hasUpdate: false,
+        latestVersion: current,
+        currentVersion: current,
+        releaseUrl: GITHUB_RELEASES_PAGE,
+        canAutoInstall: false,
+      };
+    } catch (err) {
+      // Fall back to GitHub Releases API (e.g. before first signed release is published).
+      console.warn('Native updater check unavailable, falling back to GitHub API:', err);
+    }
+  }
 
   try {
     const response = await fetch(GITHUB_RELEASES_API, {
       headers: {
-        'Accept': 'application/vnd.github.v3+json',
-        // User-Agent is required by GitHub API
-        'User-Agent': 'DLMan-Update-Checker'
-      }
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'DLMan-Update-Checker',
+      },
     });
 
     if (!response.ok) {
-      console.warn('GitHub API response not OK:', response.status);
       return {
         hasUpdate: false,
         latestVersion: null,
         currentVersion: current,
-        releaseUrl: GITHUB_RELEASES_PAGE
+        releaseUrl: GITHUB_RELEASES_PAGE,
+        canAutoInstall: false,
       };
     }
 
@@ -127,7 +157,8 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
         hasUpdate: false,
         latestVersion: null,
         currentVersion: current,
-        releaseUrl: GITHUB_RELEASES_PAGE
+        releaseUrl: GITHUB_RELEASES_PAGE,
+        canAutoInstall: false,
       };
     }
 
@@ -139,7 +170,8 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
       currentVersion: current,
       releaseUrl: release.html_url || GITHUB_RELEASES_PAGE,
       releaseNotes: release.body || undefined,
-      publishedAt: release.published_at || undefined
+      publishedAt: release.published_at || undefined,
+      canAutoInstall: false,
     };
   } catch (err) {
     console.error('Failed to check for updates:', err);
@@ -147,21 +179,56 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
       hasUpdate: false,
       latestVersion: null,
       currentVersion: current,
-      releaseUrl: GITHUB_RELEASES_PAGE
+      releaseUrl: GITHUB_RELEASES_PAGE,
+      canAutoInstall: false,
     };
   }
 }
 
 /**
- * Get the GitHub releases page URL
+ * Download, verify signature, install the pending update in-app, and relaunch DLMan.
  */
+export async function installAvailableUpdate(
+  onProgress?: (event: UpdateProgressEvent) => void,
+): Promise<void> {
+  if (!isTauriContext()) {
+    throw new Error('In-app auto-update is only available in the desktop app.');
+  }
+  const update = pendingNativeUpdate ?? (await checkNativeUpdater());
+  if (!update) {
+    throw new Error('No signed update package is currently available.');
+  }
+
+  let downloaded = 0;
+  let total: number | null = null;
+
+  await update.downloadAndInstall((ev) => {
+    if (ev.event === 'Started') {
+      total = ev.data.contentLength ?? null;
+      downloaded = 0;
+      onProgress?.({ stage: 'downloading', downloaded: 0, total, percent: total ? 0 : null });
+    } else if (ev.event === 'Progress') {
+      downloaded += ev.data.chunkLength;
+      const percent = total && total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null;
+      onProgress?.({ stage: 'downloading', downloaded, total, percent });
+    } else if (ev.event === 'Finished') {
+      onProgress?.({ stage: 'installing', downloaded, total, percent: 100 });
+    }
+  });
+
+  pendingNativeUpdate = null;
+  onProgress?.({ stage: 'restarting', downloaded, total, percent: 100 });
+  await relaunch();
+}
+
 export function getReleasesPageUrl(): string {
   return GITHUB_RELEASES_PAGE;
 }
 
-/**
- * Format a version string for display
- */
+export function getRepoUrl(): string {
+  return GITHUB_REPO_URL;
+}
+
 export function formatVersion(version: string): string {
   return version.startsWith('v') ? version : `v${version}`;
 }

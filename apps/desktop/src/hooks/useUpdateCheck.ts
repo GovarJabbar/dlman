@@ -48,12 +48,18 @@ export function useUpdateCheck() {
           const store = useUpdateStore.getState();
           if (store.shouldShowNotification()) {
             toast.info(t('about.newVersion', { version: updateInfo.latestVersion }), {
-              description: t('update.clickToDownload'),
-              duration: 10000,
+              description: updateInfo.canAutoInstall
+                ? 'Click to download, install, and restart automatically.'
+                : t('update.clickToDownload'),
+              duration: 12000,
               action: {
-                label: t('update.download'),
+                label: updateInfo.canAutoInstall ? 'Install & Restart' : t('update.download'),
                 onClick: () => {
-                  openUrl(updateInfo.releaseUrl || getReleasesPageUrl());
+                  if (updateInfo.canAutoInstall) {
+                    void useUpdateStore.getState().installUpdate();
+                  } else {
+                    void openUrl(updateInfo.releaseUrl || getReleasesPageUrl());
+                  }
                 }
               }
             });

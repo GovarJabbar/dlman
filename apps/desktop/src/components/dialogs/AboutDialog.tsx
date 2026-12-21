@@ -1,10 +1,7 @@
 import { useState, useEffect } from 'react';
-import { Download, Github, Heart, Coffee, RefreshCw, ExternalLink, Sparkles } from 'lucide-react';
+import { Download, Github, Heart, Coffee, RefreshCw, ExternalLink, Sparkles, Loader2 } from 'lucide-react';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
 import { useTranslation } from 'react-i18next';
-
-const GITHUB_URL = 'https://github.com/novincode/dlman';
-const SPONSORS_URL = 'https://github.com/sponsors/novincode';
 import {
   Dialog,
   DialogContent,
@@ -13,19 +10,29 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
 import { useUIStore } from '@/stores/ui';
 import { useUpdateStore } from '@/stores/update';
-import { getAppVersion, checkForUpdates, getReleasesPageUrl, type UpdateInfo } from '@/lib/version';
+import { getAppVersion, checkForUpdates, getRepoUrl } from '@/lib/version';
+
+const SPONSORS_URL = 'https://github.com/sponsors/novincode';
 
 export function AboutDialog() {
   const { t } = useTranslation();
   const { showAboutDialog, setShowAboutDialog } = useUIStore();
-  const markAboutSeen = useUpdateStore((s) => s.markAboutSeen);
+  const {
+    updateInfo,
+    setUpdateInfo,
+    markAboutSeen,
+    installUpdate,
+    isUpdating,
+    updateStage,
+    updateProgress,
+    updateError,
+  } = useUpdateStore();
   const [version, setVersion] = useState<string>('...');
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
 
-  // Mark about as seen when dialog opens (dismisses update badge for this session)
   useEffect(() => {
     if (showAboutDialog) {
       markAboutSeen();
@@ -43,10 +50,14 @@ export function AboutDialog() {
     }
   };
 
-  const handleOpenReleasePage = () => {
-    const url = updateInfo?.releaseUrl || getReleasesPageUrl();
-    openUrl(url);
-  };
+  const stageLabel =
+    updateStage === 'restarting'
+      ? 'Restarting DLMan…'
+      : updateStage === 'installing'
+        ? 'Installing update…'
+        : updateProgress !== null
+          ? `Downloading update (${updateProgress}%)…`
+          : 'Downloading update…';
 
   return (
     <Dialog open={showAboutDialog} onOpenChange={setShowAboutDialog}>
@@ -68,36 +79,58 @@ export function AboutDialog() {
             <p className="text-muted-foreground text-sm">{t('about.version', { version })}</p>
           </div>
 
-          {/* Update Check Section */}
+          {/* Update Check & 1-Click Auto-Update Section */}
           <div className="flex flex-col items-center gap-2">
             <Button
               variant="ghost"
               size="sm"
               className="gap-2"
               onClick={handleCheckForUpdates}
-              disabled={isCheckingUpdate}
+              disabled={isCheckingUpdate || isUpdating}
             >
               <RefreshCw className={`h-4 w-4 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
               {isCheckingUpdate ? t('about.checking') : t('about.checkUpdates')}
             </Button>
-            
+
             {updateInfo && (
-              <div className="text-center">
+              <div className="text-center w-full max-w-xs">
                 {updateInfo.hasUpdate ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-center gap-2 text-sm text-green-600 dark:text-green-400">
                       <Sparkles className="h-4 w-4" />
                       <span>{t('about.newVersion', { version: updateInfo.latestVersion })}</span>
                     </div>
-                    <Button
-                      variant="default"
-                      size="sm"
-                      className="gap-2"
-                      onClick={handleOpenReleasePage}
-                    >
-                      <ExternalLink className="h-4 w-4" />
-                      {t('about.downloadUpdate')}
-                    </Button>
+                    {isUpdating ? (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>{stageLabel}</span>
+                        </div>
+                        <Progress value={updateProgress ?? 0} className="h-2" />
+                      </div>
+                    ) : (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        className="gap-2"
+                        onClick={() => void installUpdate()}
+                      >
+                        {updateInfo.canAutoInstall ? (
+                          <>
+                            <Download className="h-4 w-4" />
+                            Install & Restart
+                          </>
+                        ) : (
+                          <>
+                            <ExternalLink className="h-4 w-4" />
+                            {t('about.downloadUpdate')}
+                          </>
+                        )}
+                      </Button>
+                    )}
+                    {updateError && (
+                      <p className="text-xs text-destructive">{updateError}</p>
+                    )}
                   </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">
@@ -118,7 +151,7 @@ export function AboutDialog() {
               variant="outline"
               size="sm"
               className="gap-2"
-              onClick={() => openUrl(GITHUB_URL)}
+              onClick={() => openUrl(getRepoUrl())}
             >
               <Github className="h-4 w-4" />
               {t('about.viewGithub')}

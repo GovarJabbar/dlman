@@ -1,41 +1,36 @@
 /**
- * Update notification store
- * 
- * Manages update availability state and allows dismissing the notification
+ * Update notification & in-app auto-updater store.
  */
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { open as openUrl } from '@tauri-apps/plugin-shell';
+import { toast } from 'sonner';
+import {
+  installAvailableUpdate,
+  getReleasesPageUrl,
+  type UpdateInfo,
+} from '@/lib/version';
 
-export interface UpdateInfo {
-  hasUpdate: boolean;
-  latestVersion: string | null;
-  currentVersion: string;
-  releaseUrl: string;
-  releaseNotes?: string;
-  publishedAt?: string;
-}
+export type { UpdateInfo };
+
+export type UpdateStage = 'idle' | 'downloading' | 'installing' | 'restarting';
 
 interface UpdateStore {
-  // Update info from last check
   updateInfo: UpdateInfo | null;
-  
-  // Whether the notification has been dismissed for this version
   dismissedVersion: string | null;
-  
-  // Session flag - has user seen the About dialog this session?
   hasSeenAboutThisSession: boolean;
-  
-  // Loading state
   isChecking: boolean;
-  
-  // Actions
+  isUpdating: boolean;
+  updateStage: UpdateStage;
+  updateProgress: number | null;
+  updateError: string | null;
+
   setUpdateInfo: (info: UpdateInfo | null) => void;
   setIsChecking: (checking: boolean) => void;
   dismissUpdate: () => void;
   markAboutSeen: () => void;
-  
-  // Computed - whether to show the notification badge
+  installUpdate: () => Promise<void>;
   shouldShowNotification: () => boolean;
 }
 
@@ -46,46 +41,94 @@ export const useUpdateStore = create<UpdateStore>()(
       dismissedVersion: null,
       hasSeenAboutThisSession: false,
       isChecking: false,
-      
-      setUpdateInfo: (info) => set({ updateInfo: info }),
+      isUpdating: false,
+      updateStage: 'idle',
+      updateProgress: null,
+      updateError: null,
+
+      setUpdateInfo: (info) => set({ updateInfo: info, updateError: null }),
       setIsChecking: (checking) => set({ isChecking: checking }),
-      
+
       dismissUpdate: () => {
         const { updateInfo } = get();
         if (updateInfo?.latestVersion) {
           set({ dismissedVersion: updateInfo.latestVersion });
         }
       },
-      
-      // Mark as seen when user opens About dialog
+
       markAboutSeen: () => {
         const { updateInfo } = get();
-        set({ 
+        set({
           hasSeenAboutThisSession: true,
-          // Also dismiss for this version
           dismissedVersion: updateInfo?.latestVersion ?? get().dismissedVersion,
         });
       },
-      
+
+      installUpdate: async () => {
+        const { updateInfo, isUpdating } = get();
+        if (isUpdating) return;
+
+        if (!updateInfo?.canAutoInstall) {
+          const url = updateInfo?.releaseUrl || getReleasesPageUrl();
+          try {
+            await openUrl(url);
+          } catch {
+            window.open(url, '_blank');
+          }
+          return;
+        }
+
+        set({
+          isUpdating: true,
+          updateStage: 'downloading',
+          updateProgress: 0,
+          updateError: null,
+        });
+
+        try {
+          await installAvailableUpdate((ev) => {
+            set({
+              updateStage: ev.stage,
+              updateProgress: ev.percent,
+            });
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          set({
+            isUpdating: false,
+            updateStage: 'idle',
+            updateProgress: null,
+            updateError: message,
+          });
+          toast.error('Auto-update failed', {
+            description: message,
+            action: {
+              label: 'Open Release',
+              onClick: () => {
+                void openUrl(updateInfo.releaseUrl || getReleasesPageUrl());
+              },
+            },
+          });
+        }
+      },
+
       shouldShowNotification: () => {
-        const { updateInfo, dismissedVersion, hasSeenAboutThisSession } = get();
+        const { updateInfo, dismissedVersion, hasSeenAboutThisSession, isUpdating } = get();
+        if (isUpdating) return true;
         if (!updateInfo?.hasUpdate || !updateInfo.latestVersion) {
           return false;
         }
-        // Don't show if user already seen About this session
         if (hasSeenAboutThisSession) {
           return false;
         }
-        // Show if not dismissed or if a newer version was released
         return dismissedVersion !== updateInfo.latestVersion;
       },
     }),
     {
       name: 'dlman-update-store',
       partialize: (state) => ({
-        // Only persist the dismissed version, not the session flag
         dismissedVersion: state.dismissedVersion,
       }),
-    }
-  )
+    },
+  ),
 );
