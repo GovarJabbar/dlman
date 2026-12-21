@@ -88,9 +88,11 @@ const TARGETS = {
   },
   'x86_64-unknown-linux-gnu': {
     ext: '',
-    ytdlpDir: {
-      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux.zip`,
-      sha256: '37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367',
+    // On Linux, single-file yt-dlp_linux unpacks to RAM tmpfs quickly and avoids
+    // 300+ Python `_internal/*.so` files that slow rpmbuild and break linuxdeploy AppImage.
+    ytdlpSingle: {
+      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux`,
+      sha256: '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a',
       entry: 'yt-dlp_linux',
     },
     deno: {
@@ -255,6 +257,40 @@ async function installOnedirYtdlp(spec, ext, force) {
   }
 }
 
+async function installSingleYtdlpResource(spec, ext, force) {
+  const entryPath = path.join(YTDLP_RES_DIR, spec.entry);
+  const stampPath = path.join(YTDLP_RES_DIR, '.sha256.json');
+  if (!force && fs.existsSync(entryPath) && fs.existsSync(stampPath)) {
+    try {
+      const stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
+      if (
+        stamp.sourceSha256 === spec.sha256 &&
+        typeof stamp.entrySha256 === 'string' &&
+        sha256File(entryPath) === stamp.entrySha256
+      ) {
+        if (!ext && process.platform !== 'win32') fs.chmodSync(entryPath, 0o755);
+        console.log(`  [cached] resources/yt-dlp/${spec.entry} (sha256 verified)`);
+        return;
+      }
+    } catch {
+      // Re-download cleanly
+    }
+  }
+  console.log(`  [fetch]  resources/yt-dlp/${spec.entry}`);
+  fs.rmSync(YTDLP_RES_DIR, { recursive: true, force: true });
+  fs.mkdirSync(YTDLP_RES_DIR, { recursive: true });
+  await downloadVerified(spec.url, spec.sha256, entryPath);
+  if (!ext && process.platform !== 'win32') {
+    fs.chmodSync(entryPath, 0o755);
+  }
+  const entrySha256 = sha256File(entryPath);
+  fs.writeFileSync(
+    stampPath,
+    `${JSON.stringify({ sourceSha256: spec.sha256, entrySha256 }, null, 2)}\n`,
+  );
+  console.log(`  [ready]  resources/yt-dlp/${spec.entry} (sha256 verified)`);
+}
+
 async function fetchTarget(target, force) {
   const cfg = TARGETS[target];
   if (!cfg) {
@@ -270,7 +306,9 @@ async function fetchTarget(target, force) {
   ];
 
   await Promise.all([
-    installOnedirYtdlp(cfg.ytdlpDir, cfg.ext, force),
+    cfg.ytdlpSingle
+      ? installSingleYtdlpResource(cfg.ytdlpSingle, cfg.ext, force)
+      : installOnedirYtdlp(cfg.ytdlpDir, cfg.ext, force),
     ...tasks.map(async ({ name, spec }) => {
       const dest = path.join(BIN_DIR, `${name}-${target}${cfg.ext}`);
       const stampPath = `${dest}.sha256.json`;
