@@ -13,7 +13,79 @@
 use crate::error::DlmanError;
 use serde::Serialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// TTL for resolved social video formats (YouTube googlevideo URLs live ~6 hours;
+/// 15 minutes keeps click-to-download instant without serving stale links).
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const RESOLVE_CACHE_MAX: usize = 64;
+
+struct CachedVideo {
+    video: SocialVideo,
+    fetched_at: Instant,
+}
+
+static RESOLVE_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, CachedVideo>>> = OnceLock::new();
+static IN_FLIGHT: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> = OnceLock::new();
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_cache() -> &'static tokio::sync::Mutex<HashMap<String, CachedVideo>> {
+    RESOLVE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn in_flight() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
+    IN_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Register Tauri's `resource_dir()` once on startup so `find_tool` locates bundled
+/// onedir tools (`resources/yt-dlp/...`) reliably on macOS, Windows, and Linux.
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
+
+/// Warm-start the bundled `yt-dlp` once in the background when DLMan opens so OS
+/// security scanners (macOS Gatekeeper / Windows Defender) verify the onedir binary
+/// ahead of time instead of blocking the user's first click.
+pub async fn warm_up() {
+    let Some(ytdlp) = find_tool("yt-dlp") else {
+        return;
+    };
+    let mut cmd = tokio::process::Command::new(&ytdlp);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let start = Instant::now();
+    match tokio::time::timeout(Duration::from_secs(20), cmd.status()).await {
+        Ok(Ok(st)) if st.success() => {
+            tracing::info!("[social] warmed up {:?} in {:.2}s", ytdlp, start.elapsed().as_secs_f64());
+        }
+        Ok(Ok(st)) => {
+            tracing::warn!("[social] warm-up exited with {:?}", st.code());
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("[social] warm-up failed: {e}");
+        }
+        Err(_) => {
+            tracing::warn!("[social] warm-up timed out");
+        }
+    }
+}
+
+fn cache_key(site: Site, url: &url::Url) -> String {
+    if site == Site::YouTube {
+        if let Some(id) = youtube_id(url) {
+            return format!("yt:{id}");
+        }
+    }
+    url.as_str().to_string()
+}
 
 /// One downloadable choice for a video.
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +93,9 @@ pub struct SocialFormat {
     pub id: String,
     pub label: String,
     pub size: Option<u64>,
+    /// True for the compact default list (best SDR stream per key tier + M4A audio);
+    /// false for secondary choices (HDR, alt codecs, low-res, Opus) behind "More formats".
+    pub primary: bool,
     /// True when this SDR video stream is not H.264 (e.g. VP9 WebM or SDR AV1 MP4), so the
     /// extension can offer a one-click Premiere-ready H.264 MP4 conversion.
     pub can_convert_mp4: bool,
@@ -54,6 +129,7 @@ impl SocialFormat {
             id: id.into(),
             label: "Audio only · M4A".into(),
             size: None,
+            primary: true,
             can_convert_mp4: false,
             convert_label: None,
             video_url: video.video_url.clone(),
@@ -136,10 +212,68 @@ fn media_ok(site: Site, u: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The formats behind `page` (a YouTube / Facebook / TikTok link).
+/// The formats behind `page` (a YouTube / Facebook / TikTok link), backed by a
+/// 15-minute in-memory cache with in-flight deduplication so background prefetch +
+/// click-to-download return instantaneously.
 pub async fn resolve(page: &str) -> Result<SocialVideo, DlmanError> {
+    resolve_inner(page, false).await
+}
+
+/// Bypass the cache and re-resolve `page` directly (used only when a cached media
+/// URL has actually expired mid-download).
+pub async fn resolve_fresh(page: &str) -> Result<SocialVideo, DlmanError> {
+    resolve_inner(page, true).await
+}
+
+async fn resolve_inner(page: &str, force_fresh: bool) -> Result<SocialVideo, DlmanError> {
     let url = url::Url::parse(page).map_err(|_| DlmanError::InvalidUrl(page.to_string()))?;
     let site = site_of(&url).ok_or_else(|| DlmanError::InvalidUrl(page.to_string()))?;
+    let key = cache_key(site, &url);
+
+    if !force_fresh {
+        loop {
+            // 1. Fast cache check
+            {
+                let mut cache = resolve_cache().lock().await;
+                if let Some(entry) = cache.get(&key) {
+                    if entry.fetched_at.elapsed() < RESOLVE_CACHE_TTL {
+                        return Ok(entry.video.clone());
+                    }
+                    cache.remove(&key);
+                }
+            }
+            // 2. Coalesce concurrent resolves for the same video (e.g. prefetch + user click)
+            let wait_on = {
+                let mut flights = in_flight().lock().await;
+                if let Some(notify) = flights.get(&key) {
+                    Some(notify.clone())
+                } else {
+                    flights.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            };
+            if let Some(notify) = wait_on {
+                notify.notified().await;
+                continue;
+            }
+            break;
+        }
+    }
+
+    struct FlightGuard(Option<String>);
+    impl Drop for FlightGuard {
+        fn drop(&mut self) {
+            if let Some(key) = self.0.take() {
+                tokio::spawn(async move {
+                    if let Some(notify) = in_flight().lock().await.remove(&key) {
+                        notify.notify_waiters();
+                    }
+                });
+            }
+        }
+    }
+    let _flight_guard = FlightGuard((!force_fresh).then(|| key.clone()));
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         // A redirect may only stay on the site (vm.tiktok.com → www.tiktok.com).
@@ -160,6 +294,20 @@ pub async fn resolve(page: &str) -> Result<SocialVideo, DlmanError> {
     });
     if v.formats.is_empty() {
         return Err(DlmanError::Unknown("No downloadable video found (private, login-only or removed?)".into()));
+    }
+
+    {
+        let mut cache = resolve_cache().lock().await;
+        if cache.len() >= RESOLVE_CACHE_MAX && !cache.contains_key(&key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, e)| e.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, CachedVideo { video: v.clone(), fetched_at: Instant::now() });
     }
     Ok(v)
 }
@@ -283,6 +431,14 @@ async fn run_ytdlp(ytdlp: &std::path::Path, url: &str) -> Result<Value, DlmanErr
     ).unwrap_or_default();
     let mut cmd = tokio::process::Command::new(ytdlp);
     cmd.args(["-J", "--no-warnings", "--no-playlist", "--ignore-config"]);
+    if url.contains("youtube.com/") || url.contains("youtu.be/") {
+        // Skip HLS/DASH manifests, translated subtitles, and web_safari m3u8 client —
+        // we only download direct HTTPS streams, so skipping them cuts resolve time ~25%.
+        cmd.args([
+            "--extractor-args",
+            "youtube:player_client=default,-web_safari;skip=hls,dash,translated_subs",
+        ]);
+    }
     // Explicitly point yt-dlp at our bundled dlman-deno (or system deno) so it solves
     // YouTube's JS challenge even when bundled under the `dlman-deno` sidecar name.
     if let Some(deno) = find_tool("deno") {
@@ -334,6 +490,7 @@ fn tiktok_from_ytdlp(j: &Value) -> Option<SocialVideo> {
         id: "tt-play".into(),
         label: best["height"].as_u64().map_or("Original".into(), |h| format!("{h}p · original")),
         size: best["filesize"].as_u64(),
+        primary: true,
         can_convert_mp4: false,
         convert_label: None,
         video_url: best["url"].as_str()?.to_string(),
@@ -516,18 +673,22 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
                 (s.mime.starts_with("video/mp4") || s.mime.starts_with("video/webm")) && s.res_p() > 0
             })
             .collect();
-        // Highest resolution first; per tier: SDR before HDR, MP4 before WebM, higher fps
-        // before codec preference (so H.264 30fps never hides AV1 60fps), H.264 before AV1,
-        // then higher bitrate.
+        // Highest resolution first; per tier: SDR before HDR, higher fps before codec
+        // preference (so H.264 30fps never hides 60fps VP9/AV1), H.264 before AV1/VP9,
+        // MP4 before WebM, then higher bitrate.
         videos.sort_by_key(|s| (
             std::cmp::Reverse(s.res_p()),
             s.hdr,
-            s.is_webm(),
             std::cmp::Reverse(s.fps),
             !s.mime.contains("avc1"),
+            s.is_webm(),
             std::cmp::Reverse(s.bitrate),
         ));
-        videos.dedup_by_key(|s| (s.res_p(), s.hdr, s.is_webm()));
+        // Deduplicate by (tier, hdr, container) while preserving the best stream for each.
+        let mut seen_bucket: HashSet<(u64, bool, bool)> = HashSet::new();
+        videos.retain(|s| seen_bucket.insert((s.res_p(), s.hdr, s.is_webm())));
+
+        let mut primary_tiers: HashSet<u64> = HashSet::new();
         for v in videos {
             let Some((a, ext, audio_ext)) = (if v.is_webm() {
                 audio_webm
@@ -558,10 +719,14 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
             let convert_label = can_convert_mp4.then(|| {
                 if ext == "mp4" { "→ H.264".into() } else { "→ MP4".into() }
             });
+            // Compact default list: one best SDR format per key tier (>= 480p).
+            // HDR, alternate codecs/containers, and <=360p stay under "More formats".
+            let primary = !v.hdr && p >= 480 && primary_tiers.insert(p);
             out.push(SocialFormat {
                 id: format!("yt-v{}", v.itag),
                 label: format!("{p}p{fps}{hdr}{tag} · {} · {}", v.codec_name(), ext.to_ascii_uppercase()),
                 size: v.bytes.zip(a.bytes).map(|(x, y)| x + y),
+                primary,
                 can_convert_mp4,
                 convert_label,
                 video_url: v.url.to_string(),
@@ -572,7 +737,15 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
                 extract_audio: false,
             });
         }
+        // If a video only had HDR or <480p adaptive streams, promote the best row to primary
+        // so the compact view is never empty.
+        if !out.iter().any(|f| f.primary) {
+            if let Some(first) = out.first_mut() {
+                first.primary = true;
+            }
+        }
     }
+    let has_primary_video = out.iter().any(|f| f.primary);
     if let Some(m) = muxed
         .iter()
         .filter(|s| s.mime.starts_with("video/mp4") || s.mime.starts_with("video/webm"))
@@ -582,6 +755,7 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
             id: format!("yt-m{}", m.itag),
             label: format!("{}p · single file", m.res_p()),
             size: m.bytes,
+            primary: !has_primary_video,
             can_convert_mp4: false,
             convert_label: None,
             video_url: m.url.to_string(),
@@ -597,6 +771,7 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
             id: format!("yt-a{}", a.itag),
             label: "Audio only · M4A".into(),
             size: a.bytes,
+            primary: true,
             can_convert_mp4: false,
             convert_label: None,
             video_url: a.url.to_string(),
@@ -612,6 +787,7 @@ pub fn youtube_formats(j: &Value) -> Result<SocialVideo, DlmanError> {
             id: format!("yt-a{}", a.itag),
             label: "Audio only · Opus (WEBM)".into(),
             size: a.bytes,
+            primary: audio_mp4.is_none(),
             can_convert_mp4: false,
             convert_label: None,
             video_url: a.url.to_string(),
@@ -736,7 +912,7 @@ async fn facebook(client: &reqwest::Client, url: &url::Url) -> Result<SocialVide
         let mut formats = Vec::new();
         for (id, label, u) in [("fb-hd", "HD", hd), ("fb-sd", "SD", sd)] {
             if let Some(u) = u {
-                formats.push(SocialFormat { id: id.into(), label: label.into(), size: None, can_convert_mp4: false, convert_label: None, video_url: u, audio_url: None, audio_ext: None, aac_audio_url: None, ext: "mp4".into(), extract_audio: false });
+                formats.push(SocialFormat { id: id.into(), label: label.into(), size: None, primary: true, can_convert_mp4: false, convert_label: None, video_url: u, audio_url: None, audio_ext: None, aac_audio_url: None, ext: "mp4".into(), extract_audio: false });
             }
         }
         if let Some(small) = formats.last() {
@@ -815,6 +991,7 @@ async fn tiktok(client: &reqwest::Client, url: &url::Url) -> Result<SocialVideo,
             id: "tt-play".into(),
             label: height.map_or("Original".into(), |h| format!("{h}p · original")),
             size,
+            primary: true,
             can_convert_mp4: false,
             convert_label: None,
             video_url: play,
@@ -899,35 +1076,61 @@ pub async fn fetch_ranged(url: &str, dest: &std::path::Path) -> Result<(), Strin
     }
 }
 
-/// Directories where Tauri bundles sidecar binaries relative to the app executable.
+/// Directories where Tauri bundles sidecar binaries & onedir tool resources.
 pub fn bundled_tool_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(res) = RESOURCE_DIR.get() {
+        dirs.push(res.join("resources").join("yt-dlp"));
+        dirs.push(res.join("yt-dlp"));
+        dirs.push(res.join("bin"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("resources").join("yt-dlp"));
+            dirs.push(dir.join("yt-dlp"));
             dirs.push(dir.join("bin"));
             #[cfg(target_os = "macos")]
             if let Some(contents) = dir.parent() {
+                dirs.push(contents.join("Resources").join("resources").join("yt-dlp"));
+                dirs.push(contents.join("Resources").join("yt-dlp"));
                 dirs.push(contents.join("Resources").join("bin"));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(prefix) = dir.parent() {
+                dirs.push(prefix.join("lib").join("DLMan").join("resources").join("yt-dlp"));
+                dirs.push(prefix.join("lib").join("dlman").join("resources").join("yt-dlp"));
             }
         }
     }
     dirs
 }
 
-/// A tool bundled beside the app (`dlman-<name>` first to avoid Linux `/usr/bin` collisions),
-/// on PATH, or in the usual install places.
+/// A tool bundled beside the app (fast onedir `yt-dlp` first, then `dlman-<name>`
+/// sidecars to avoid Linux `/usr/bin` collisions), on PATH, or in usual install places.
 pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+    let mut bundled_names: Vec<String> = Vec::new();
+    if name == "yt-dlp" {
+        // Prefer the pre-extracted PyInstaller onedir binary (~0.29s startup vs ~8-12s onefile).
+        #[cfg(target_os = "macos")]
+        bundled_names.push("yt-dlp_macos".into());
+        #[cfg(target_os = "linux")]
+        bundled_names.push("yt-dlp_linux".into());
+        #[cfg(windows)]
+        bundled_names.push("yt-dlp.exe".into());
+    }
     let prefixed = if cfg!(windows) { format!("dlman-{name}.exe") } else { format!("dlman-{name}") };
     let plain = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    bundled_names.push(prefixed);
+    if !bundled_names.contains(&plain) {
+        bundled_names.push(plain.clone());
+    }
     for dir in bundled_tool_dirs() {
-        let p = dir.join(&prefixed);
-        if p.is_file() {
-            return Some(p);
-        }
-        let p = dir.join(&plain);
-        if p.is_file() {
-            return Some(p);
+        for cand in &bundled_names {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1055,6 +1258,16 @@ mod tests {
         assert!(!v.formats[4].can_convert_mp4);
         // 1080p VP9 WebM
         assert_eq!(v.formats[5].label, "1080p · VP9 · WEBM");
+
+        // Compact primary list: one best SDR stream per >=480p tier + Audio M4A
+        // (4K SDR AV1 MP4, 1080p H.264 MP4, Audio M4A; 8K HDR & 4K HDR & 4K/1080p VP9 & Opus & single-file sit under "More formats").
+        let primary_ids: Vec<_> = v.formats.iter().filter(|f| f.primary).map(|f| f.id.as_str()).collect();
+        assert_eq!(primary_ids, ["yt-v401", "yt-v137", "yt-a140"]);
+        // Normalized cache key deduplicates YouTube query/host variations to the 11-char video ID.
+        assert_eq!(
+            cache_key(Site::YouTube, &u("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s")),
+            cache_key(Site::YouTube, &u("https://youtu.be/dQw4w9WgXcQ"))
+        );
 
         // VP9-only 4K with only AAC audio falls back to MKV; portrait 4K (2160x3840) is kept.
         let vp9_only = serde_json::json!({

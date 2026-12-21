@@ -498,9 +498,7 @@ impl DlmanCore {
             if !done {
                 return;
             }
-            // Fresh audio link: track actual URL + ext + codec together so a fallback
-            // from AAC to Opus never runs `-c:a copy` into MP4.
-            let (audio_url, audio_ext, audio_is_aac) = match social::resolve(&page).await.ok().and_then(|v| {
+            let extract_audio_choice = |v: social::SocialVideo| {
                 v.formats.into_iter().find(|f| f.id == format_id).and_then(|f| {
                     if convert_to_mp4 {
                         f.aac_audio_url.map(|u| (u, "m4a".to_string(), true)).or_else(|| {
@@ -518,12 +516,23 @@ impl DlmanCore {
                         })
                     }
                 })
-            }) {
-                Some(t) => t,
-                None => (audio_url, audio_ext, audio_is_aac),
             };
-            let audio = video.destination.join(".dlman-cache").join(format!("{}.audio.{audio_ext}", video.id));
-            let a = social::fetch_ranged(&audio_url, &audio).await;
+            let mut audio_ext = audio_ext;
+            let mut audio_is_aac = audio_is_aac;
+            let mut audio = video.destination.join(".dlman-cache").join(format!("{}.audio.{audio_ext}", video.id));
+            let mut a = social::fetch_ranged(&audio_url, &audio).await;
+            if a.is_err() {
+                // Only pay for a fresh yt-dlp resolve if the cached audio URL actually expired/failed.
+                if let Some((fresh_url, fresh_ext, fresh_is_aac)) =
+                    social::resolve_fresh(&page).await.ok().and_then(extract_audio_choice)
+                {
+                    let _ = tokio::fs::remove_file(&audio).await;
+                    audio_ext = fresh_ext;
+                    audio_is_aac = fresh_is_aac;
+                    audio = video.destination.join(".dlman-cache").join(format!("{}.audio.{audio_ext}", video.id));
+                    a = social::fetch_ranged(&fresh_url, &audio).await;
+                }
+            }
             match a {
                 Err(e) => fail(format!("audio track failed: {e}")).await,
                 Ok(()) => {

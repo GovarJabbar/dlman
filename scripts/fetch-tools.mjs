@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_DIR = path.resolve(__dirname, '../apps/desktop/src-tauri/binaries');
+const YTDLP_RES_DIR = path.resolve(__dirname, '../apps/desktop/src-tauri/resources/yt-dlp');
 
 const YTDLP_VERSION = '2026.12.12';
 const DENO_VERSION = 'v2.9.9';
@@ -27,10 +28,10 @@ const BTBN_TAG = 'autobuild-2026-12-21-12-44';
 const TARGETS = {
   'aarch64-apple-darwin': {
     ext: '',
-    ytdlp: {
-      kind: 'raw',
-      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos`,
-      sha256: '1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619',
+    ytdlpDir: {
+      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos.zip`,
+      sha256: '29148ce37b511c90c7df1972b0c42746b20eef22dfc307224a1364ca3b5e1991',
+      entry: 'yt-dlp_macos',
     },
     deno: {
       kind: 'zip',
@@ -47,10 +48,10 @@ const TARGETS = {
   },
   'x86_64-apple-darwin': {
     ext: '',
-    ytdlp: {
-      kind: 'raw',
-      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos`,
-      sha256: '1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619',
+    ytdlpDir: {
+      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_macos.zip`,
+      sha256: '29148ce37b511c90c7df1972b0c42746b20eef22dfc307224a1364ca3b5e1991',
+      entry: 'yt-dlp_macos',
     },
     deno: {
       kind: 'zip',
@@ -67,10 +68,10 @@ const TARGETS = {
   },
   'x86_64-pc-windows-msvc': {
     ext: '.exe',
-    ytdlp: {
-      kind: 'raw',
-      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp.exe`,
-      sha256: '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6',
+    ytdlpDir: {
+      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_win.zip`,
+      sha256: '838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7',
+      entry: 'yt-dlp.exe',
     },
     deno: {
       kind: 'zip',
@@ -87,10 +88,10 @@ const TARGETS = {
   },
   'x86_64-unknown-linux-gnu': {
     ext: '',
-    ytdlp: {
-      kind: 'raw',
-      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux`,
-      sha256: '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a',
+    ytdlpDir: {
+      url: `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux.zip`,
+      sha256: '37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367',
+      entry: 'yt-dlp_linux',
     },
     deno: {
       kind: 'zip',
@@ -206,6 +207,68 @@ async function installSpec(spec, dest, ext) {
   }
 }
 
+async function installOnedirYtdlp(spec, ext, force) {
+  const entryPath = path.join(YTDLP_RES_DIR, spec.entry);
+  const stampPath = path.join(YTDLP_RES_DIR, '.sha256.json');
+  if (!force && fs.existsSync(entryPath) && fs.existsSync(stampPath)) {
+    try {
+      const stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
+      if (
+        stamp.sourceSha256 === spec.sha256 &&
+        typeof stamp.entrySha256 === 'string' &&
+        sha256File(entryPath) === stamp.entrySha256
+      ) {
+        if (!ext && process.platform !== 'win32') fs.chmodSync(entryPath, 0o755);
+        console.log(`  [cached] resources/yt-dlp/${spec.entry} (onedir, entry sha256 verified)`);
+        return;
+      }
+    } catch {
+      // Re-extract cleanly
+    }
+  }
+
+  console.log(`  [fetch]  resources/yt-dlp/${spec.entry} (fast onedir bundle)`);
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dlman-ytdlp-'));
+  const archive = path.join(workDir, 'yt-dlp.zip');
+  const extractDir = path.join(workDir, 'extracted');
+  fs.mkdirSync(extractDir, { recursive: true });
+  try {
+    await downloadVerified(spec.url, spec.sha256, archive);
+    if (process.platform === 'win32') {
+      execFileSync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+        ],
+        { stdio: 'inherit' },
+      );
+    } else {
+      execFileSync('unzip', ['-oq', archive, '-d', extractDir], { stdio: 'inherit' });
+    }
+    const foundEntry = findFileRecursive(extractDir, spec.entry);
+    if (!foundEntry) {
+      throw new Error(`Expected ${spec.entry} inside ${spec.url}`);
+    }
+    const bundleRoot = path.dirname(foundEntry);
+    fs.rmSync(YTDLP_RES_DIR, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(YTDLP_RES_DIR), { recursive: true });
+    fs.cpSync(bundleRoot, YTDLP_RES_DIR, { recursive: true, verbatimSymlinks: true });
+    if (!ext && process.platform !== 'win32') {
+      fs.chmodSync(entryPath, 0o755);
+    }
+    const entrySha256 = sha256File(entryPath);
+    fs.writeFileSync(
+      stampPath,
+      `${JSON.stringify({ sourceSha256: spec.sha256, entrySha256 }, null, 2)}\n`,
+    );
+    console.log(`  [ready]  resources/yt-dlp/${spec.entry} (onedir, sha256 verified)`);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 async function fetchTarget(target, force) {
   const cfg = TARGETS[target];
   if (!cfg) {
@@ -216,13 +279,13 @@ async function fetchTarget(target, force) {
   console.log(`\n==> Fetching pinned, SHA-256-verified tools for ${target}`);
 
   const tasks = [
-    { name: 'dlman-yt-dlp', spec: cfg.ytdlp },
     { name: 'dlman-ffmpeg', spec: cfg.ffmpeg },
     { name: 'dlman-deno', spec: cfg.deno },
   ];
 
-  await Promise.all(
-    tasks.map(async ({ name, spec }) => {
+  await Promise.all([
+    installOnedirYtdlp(cfg.ytdlpDir, cfg.ext, force),
+    ...tasks.map(async ({ name, spec }) => {
       const dest = path.join(BIN_DIR, `${name}-${target}${cfg.ext}`);
       const stampPath = `${dest}.sha256.json`;
       let cacheHit = false;
@@ -256,7 +319,7 @@ async function fetchTarget(target, force) {
       const mb = (fs.statSync(dest).size / 1048576).toFixed(1);
       console.log(`  [ready]  ${path.basename(dest)} (${mb} MB, sha256 verified)`);
     }),
-  );
+  ]);
 }
 
 async function main() {

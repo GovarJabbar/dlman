@@ -41,6 +41,11 @@ pub fn run() {
             // Enable forwarding Rust logs to the frontend Dev Console.
             log_forward::set_app_handle(app.handle().clone());
 
+            // Register Tauri's resource_dir so dlman-core locates the fast bundled onedir yt-dlp.
+            if let Ok(res_dir) = app.path().resource_dir() {
+                dlman_core::social::set_resource_dir(res_dir);
+            }
+
             // Initialize application state synchronously using block_on
             let data_dir = app
                 .path()
@@ -59,6 +64,10 @@ pub fn run() {
                     
                     // Start browser integration server
                     state.start_browser_server(app.handle().clone());
+
+                    // Warm up bundled yt-dlp once in the background so Gatekeeper / Defender
+                    // finishes scanning on app launch instead of delaying the user's first click.
+                    tauri::async_runtime::spawn(dlman_core::social::warm_up());
                     
                     app.manage(state);
                     tracing::info!("DLMan initialized successfully");

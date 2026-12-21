@@ -16,6 +16,7 @@ interface SocialFormat {
   id: string;
   label: string;
   size?: number | null;
+  primary?: boolean;
   can_convert_mp4?: boolean;
   convert_label?: string;
 }
@@ -101,6 +102,10 @@ export class SocialOverlay {
   private link: string | null = null;
   private video: HTMLVideoElement | null = null;
   private dismissed: string | null = null; // link whose button the user closed
+  private prefetchTimer: number | null = null;
+  private prefetchLink: string | null = null;
+  private prefetchPromise: Promise<Resolved> | null = null;
+  private prefetchResult: Resolved | null = null;
   private timer: number;
   private onToast: (title: string, msg: string) => void;
   private outside = (e: MouseEvent) => {
@@ -116,11 +121,17 @@ export class SocialOverlay {
     style.textContent =
       shadowCSS() +
       '.pill{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}' +
-      '.dd{max-height:60vh;overflow:auto}.pill.up .dd{top:auto;bottom:calc(100% + 6px)}' +
+      '.dd{min-width:260px;max-height:60vh;overflow:auto;padding:3px 0}.pill.up .dd{top:auto;bottom:calc(100% + 6px)}' +
+      '.dd-hdr{padding:5px 10px 3px;font-size:9px}' +
+      '.dd-item{padding:5px 10px;font-size:11.5px;gap:8px}' +
+      '.dd-meta{font-size:10px;color:#8a8a8a}' +
       '.dd-msg{padding:8px 12px;font-size:11.5px;color:#bbb;max-width:280px;white-space:normal}' +
       '.dd-right{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}' +
       '.dd-mp4{padding:2px 6px;border-radius:4px;font-size:10px;font-weight:700;letter-spacing:.02em;background:rgba(59,130,246,.22);color:#93c5fd;border:1px solid rgba(59,130,246,.42);cursor:pointer;transition:background .12s,color .12s,border-color .12s}' +
-      '.dd-mp4:hover{background:#2563eb;color:#fff;border-color:#60a5fa}';
+      '.dd-mp4:hover{background:#2563eb;color:#fff;border-color:#60a5fa}' +
+      '.dd-more{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;padding:5px 10px;margin-top:2px;border:0;border-top:1px solid rgba(255,255,255,.08);background:transparent;color:#93c5fd;font:600 10.5px/1.2 inherit;cursor:pointer;transition:background .12s,color .12s}' +
+      '.dd-more:hover{background:rgba(59,130,246,.18);color:#fff}' +
+      '.dd-extra{display:none}.dd.expanded .dd-extra{display:block}';
     shadow.appendChild(style);
 
     this.pill = document.createElement('div');
@@ -179,8 +190,12 @@ export class SocialOverlay {
     if (link !== this.link) {
       this.link = link;
       this.close();
+      this.resetPrefetch();
       // A different video brings the button back (same video, e.g. TikTok handle filled in later: stays hidden).
-      if (link && videoKey(link) !== this.dismissed) this.dismissed = null;
+      if (link && videoKey(link) !== this.dismissed) {
+        this.dismissed = null;
+        this.schedulePrefetch(link);
+      }
     }
     this.video = link && videoKey(link) !== this.dismissed ? video : null;
     if (!this.video || inFullscreen(this.video.getBoundingClientRect())) {
@@ -245,18 +260,60 @@ export class SocialOverlay {
     this.menu().appendChild(m);
   }
 
+  private resetPrefetch() {
+    if (this.prefetchTimer !== null) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+    this.prefetchLink = null;
+    this.prefetchPromise = null;
+    this.prefetchResult = null;
+  }
+
+  /** Silently warm DLMan's resolve cache in the background when a video page loads
+   *  so clicking "Download this video" opens the quality list instantaneously. */
+  private schedulePrefetch(link: string) {
+    this.prefetchTimer = window.setTimeout(() => {
+      this.prefetchTimer = null;
+      if (this.link !== link || videoKey(link) === this.dismissed) return;
+      void this.resolveLink(link);
+    }, 300);
+  }
+
+  private resolveLink(link: string): Promise<Resolved> {
+    if (this.prefetchLink === link) {
+      if (this.prefetchResult?.success) return Promise.resolve(this.prefetchResult);
+      if (this.prefetchPromise) return this.prefetchPromise;
+    }
+    this.prefetchLink = link;
+    this.prefetchResult = null;
+    const p = send<Resolved>({ type: 'social-resolve', url: link })
+      .catch((e): Resolved => ({ success: false, error: String(e) }))
+      .then((res) => {
+        if (this.prefetchLink === link) {
+          this.prefetchPromise = null;
+          // Only cache successes; if DLMan wasn't open yet, clicking retries immediately.
+          this.prefetchResult = res.success ? res : null;
+        }
+        return res;
+      });
+    this.prefetchPromise = p;
+    return p;
+  }
+
   private async toggle() {
     if (this.dd) return this.close();
     const link = this.link;
     if (!link) return;
-    this.message('Finding qualities…');
     let res: Resolved;
-    try {
-      res = await send<Resolved>({ type: 'social-resolve', url: link });
-    } catch (e) {
-      res = { success: false, error: String(e) };
+    if (this.prefetchLink === link && this.prefetchResult?.success) {
+      // Already warmed in the background — render immediately with zero spinner!
+      res = this.prefetchResult;
+    } else {
+      this.message('Finding qualities…');
+      res = await this.resolveLink(link);
+      if (this.link !== link || !this.dd) return; // navigated away / closed meanwhile
     }
-    if (this.link !== link || !this.dd) return; // navigated away / closed meanwhile
     if (!res.success) return this.message(res.error || 'DLMan is not running');
 
     const dd = this.menu();
@@ -264,7 +321,8 @@ export class SocialOverlay {
     hdr.className = 'dd-hdr';
     hdr.textContent = `${res.video.site} · select quality`;
     dd.appendChild(hdr);
-    for (const f of res.video.formats) {
+
+    const buildRow = (f: SocialFormat): HTMLElement => {
       const item = document.createElement('div');
       item.className = 'dd-item';
       item.setAttribute('role', 'menuitem');
@@ -330,13 +388,45 @@ export class SocialOverlay {
         if (e.target !== item) return;
         if (e.key === 'Enter' || e.key === ' ') go(e);
       });
-      dd.appendChild(item);
+      return item;
+    };
+
+    const primaryFormats = res.video.formats.filter((f) => f.primary !== false);
+    const extraFormats = res.video.formats.filter((f) => f.primary === false);
+    const shownPrimary = primaryFormats.length ? primaryFormats : res.video.formats;
+    for (const f of shownPrimary) {
+      dd.appendChild(buildRow(f));
     }
+
+    if (extraFormats.length > 0 && primaryFormats.length > 0) {
+      const extraWrap = document.createElement('div');
+      extraWrap.className = 'dd-extra';
+      for (const f of extraFormats) {
+        extraWrap.appendChild(buildRow(f));
+      }
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'dd-more';
+      const collapsedLabel = `More formats (${extraFormats.length} · HDR / AV1 / WebM) ▾`;
+      const expandedLabel = 'Fewer formats ▴';
+      moreBtn.textContent = collapsedLabel;
+      const toggleMore = (e: Event) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const expanded = dd.classList.toggle('expanded');
+        moreBtn.textContent = expanded ? expandedLabel : collapsedLabel;
+      };
+      moreBtn.addEventListener('click', toggleMore);
+      dd.appendChild(extraWrap);
+      dd.appendChild(moreBtn);
+    }
+
     (dd.querySelector('.dd-item') as HTMLElement | null)?.focus();
   }
 
   destroy() {
     clearInterval(this.timer);
+    this.resetPrefetch();
     document.removeEventListener('click', this.outside, true);
     this.host.remove();
   }

@@ -1,11 +1,11 @@
 {
   "bundle": {
     "externalBin": [
-      "binaries/dlman-yt-dlp",
       "binaries/dlman-ffmpeg",
       "binaries/dlman-deno"
     ],
     "resources": [
+      "resources/yt-dlp/**/*",
       "resources/extensions/**/*",
       "resources/THIRD_PARTY_LICENSES.txt"
     ]
