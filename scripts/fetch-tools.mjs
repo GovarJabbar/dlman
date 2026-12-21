@@ -179,15 +179,9 @@ async function installSpec(spec, dest, ext) {
       if (spec.kind === 'tar.xz') {
         execFileSync('tar', ['-xJf', archive, '-C', workDir], { stdio: 'inherit' });
       } else if (process.platform === 'win32') {
-        execFileSync(
-          'powershell',
-          [
-            '-NoProfile',
-            '-Command',
-            `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${workDir.replace(/'/g, "''")}' -Force`,
-          ],
-          { stdio: 'inherit' },
-        );
+        // Windows 10/11 ships bsdtar (`tar.exe`) which extracts .zip cleanly without
+        // PowerShell Expand-Archive .NET overload issues on Windows Server runners.
+        execFileSync('tar', ['-xf', archive, '-C', workDir], { stdio: 'inherit' });
       } else {
         execFileSync('unzip', ['-oq', archive, '-d', workDir], { stdio: 'inherit' });
       }
@@ -235,15 +229,7 @@ async function installOnedirYtdlp(spec, ext, force) {
   try {
     await downloadVerified(spec.url, spec.sha256, archive);
     if (process.platform === 'win32') {
-      execFileSync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-        ],
-        { stdio: 'inherit' },
-      );
+      execFileSync('tar', ['-xf', archive, '-C', extractDir], { stdio: 'inherit' });
     } else {
       execFileSync('unzip', ['-oq', archive, '-d', extractDir], { stdio: 'inherit' });
     }
