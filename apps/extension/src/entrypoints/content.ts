@@ -393,7 +393,7 @@ export default defineContentScript({
 
     // Notify background we're ready — triggers delivery of any
     // stream URLs caught by webRequest before we loaded.
-    browser.runtime.sendMessage({ type: 'content-script-ready' }).catch(() => {});
+    browser?.runtime?.sendMessage?.({ type: 'content-script-ready' })?.catch?.(() => {});
 
     // ========================================================================
     // Video Detection & Overlay
@@ -406,10 +406,10 @@ export default defineContentScript({
       : null;
 
     const overlayManager = new VideoOverlayManager((request: MediaDownloadRequest) => {
-      browser.runtime.sendMessage({
+      browser?.runtime?.sendMessage?.({
         type: 'media-download',
         request,
-      }).catch((err) => {
+      })?.catch?.((err) => {
         console.error('[DLMan] Failed to send media download request:', err);
       });
       showDlmanToast(1);
@@ -435,10 +435,10 @@ export default defineContentScript({
 
         if (!social) overlayManager.addOverlay(media, variants);
 
-        browser.runtime.sendMessage({
+        browser?.runtime?.sendMessage?.({
           type: 'media-detected',
           media,
-        }).catch(() => {});
+        })?.catch?.(() => {});
       },
       minDuration: 8,
       observeDOM: true,

@@ -90,8 +90,22 @@ function videoKey(link: string | null): string | null {
   return link && link.replace(/\/@[\w.-]*\/video\//, '/video/');
 }
 
-function send<T>(msg: object): Promise<T> {
-  return browser.runtime.sendMessage(msg) as Promise<T>;
+async function send<T>(msg: object): Promise<T> {
+  const rt =
+    (typeof browser !== 'undefined' && browser?.runtime) ||
+    (typeof chrome !== 'undefined' && chrome?.runtime);
+  if (!rt || typeof rt.sendMessage !== 'function') {
+    throw new Error('Extension was updated — refresh this tab (⌘R / F5)');
+  }
+  try {
+    return (await rt.sendMessage(msg)) as T;
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err);
+    if (/context invalidated|receiving end does not exist/i.test(text)) {
+      throw new Error('Extension was updated — refresh this tab (⌘R / F5)');
+    }
+    throw err;
+  }
 }
 
 export class SocialOverlay {
@@ -288,7 +302,10 @@ export class SocialOverlay {
     this.prefetchLink = link;
     this.prefetchResult = null;
     const p = send<Resolved>({ type: 'social-resolve', url: link })
-      .catch((e): Resolved => ({ success: false, error: String(e) }))
+      .catch((e): Resolved => ({
+        success: false,
+        error: e instanceof Error ? e.message : String(e),
+      }))
       .then((res) => {
         if (this.prefetchLink === link) {
           this.prefetchPromise = null;
@@ -339,7 +356,10 @@ export class SocialOverlay {
           url: link,
           format_id: f.id,
           convert_to_mp4: convertToMp4,
-        }).catch((err): { success: boolean; error?: string; filename?: string } => ({ success: false, error: String(err) }));
+        }).catch((err): { success: boolean; error?: string; filename?: string } => ({
+          success: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
         if (r.success) {
           const name = r.filename || res.video.title;
           this.onToast(
