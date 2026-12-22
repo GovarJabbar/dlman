@@ -1203,3 +1203,198 @@ pub fn sync_managed_extensions_on_startup(app_handle: tauri::AppHandle) {
         }
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExtensionSetupStatus {
+    pub extension_connected: bool,
+    pub any_installed: bool,
+    pub browsers_detected: Vec<String>,
+    pub chrome_extracted: bool,
+    pub chrome_installed: bool,
+    pub firefox_extracted: bool,
+    pub firefox_installed: bool,
+    pub safari_installed: bool,
+    pub safari_enabled: bool,
+}
+
+fn chromium_profile_has_dlman(user_data_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(user_data_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != "Default" && !name.starts_with("Profile ") {
+            continue;
+        }
+        for pref_file in ["Preferences", "Secure Preferences"] {
+            let fp = p.join(pref_file);
+            if let Ok(text) = std::fs::read_to_string(&fp) {
+                if text.contains("DLMan-Extension-Chrome")
+                    || text.contains("dlman-extension-chrome")
+                    || text.contains("DLMan - Download Manager")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn firefox_profiles_have_dlman(profiles_root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(profiles_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        for file in ["extensions.json", "addons.json"] {
+            if let Ok(text) = std::fs::read_to_string(p.join(file)) {
+                if text.contains("dlman@ideyenovin.gmail.com") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn check_extension_status(
+    app_handle: tauri::AppHandle,
+) -> Result<ExtensionSetupStatus, String> {
+    let extension_connected = crate::browser_server::is_extension_connected();
+    let base_dir = managed_extension_base_dir(&app_handle);
+    let chrome_extracted = base_dir
+        .as_ref()
+        .map(|b| b.join("DLMan-Extension-Chrome").join("manifest.json").is_file())
+        .unwrap_or(false);
+    let firefox_extracted = base_dir
+        .as_ref()
+        .map(|b| b.join("DLMan-Extension-Firefox").join("manifest.json").is_file())
+        .unwrap_or(false);
+
+    let mut browsers_detected: Vec<String> = Vec::new();
+    let mut chrome_installed = false;
+    let mut firefox_installed = false;
+    let mut safari_installed = false;
+    let mut safari_enabled = false;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let app_support = home.join("Library/Application Support");
+            let chromium_checks: &[(&str, &str, PathBuf)] = &[
+                ("Chrome", "/Applications/Google Chrome.app", app_support.join("Google/Chrome")),
+                ("Brave", "/Applications/Brave Browser.app", app_support.join("BraveSoftware/Brave-Browser")),
+                ("Edge", "/Applications/Microsoft Edge.app", app_support.join("Microsoft Edge")),
+            ];
+            for (label, app_bundle, data_dir) in chromium_checks {
+                if std::path::Path::new(app_bundle).exists() || data_dir.is_dir() {
+                    browsers_detected.push((*label).to_string());
+                    if chromium_profile_has_dlman(data_dir) {
+                        chrome_installed = true;
+                    }
+                }
+            }
+            let ff_profiles = app_support.join("Firefox/Profiles");
+            if std::path::Path::new("/Applications/Firefox.app").exists() || ff_profiles.is_dir() {
+                browsers_detected.push("Firefox".to_string());
+                if firefox_profiles_have_dlman(&ff_profiles) {
+                    firefox_installed = true;
+                }
+            }
+            if std::path::Path::new("/Applications/Safari.app").exists() {
+                browsers_detected.push("Safari".to_string());
+            }
+            let safari_app = home.join("Applications/DLMan for Safari.app");
+            safari_installed = safari_app.join("Contents/Info.plist").is_file();
+            if safari_installed {
+                if let Ok(out) = std::process::Command::new("pluginkit")
+                    .args(["-m", "-i", "com.dlman.DLMan-for-Safari.Extension"])
+                    .output()
+                {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    // pluginkit prefixes enabled extensions with '+'
+                    safari_enabled = stdout.lines().any(|l| l.trim_start().starts_with('+'));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let chromium_checks: &[(&str, PathBuf)] = &[
+                ("Chrome", local_app.join("Google/Chrome/User Data")),
+                ("Edge", local_app.join("Microsoft/Edge/User Data")),
+                ("Brave", local_app.join("BraveSoftware/Brave-Browser/User Data")),
+            ];
+            for (label, data_dir) in chromium_checks {
+                if data_dir.is_dir() {
+                    browsers_detected.push((*label).to_string());
+                    if chromium_profile_has_dlman(data_dir) {
+                        chrome_installed = true;
+                    }
+                }
+            }
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let ff_profiles = roaming.join("Mozilla/Firefox/Profiles");
+            if ff_profiles.is_dir() {
+                browsers_detected.push("Firefox".to_string());
+                if firefox_profiles_have_dlman(&ff_profiles) {
+                    firefox_installed = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let cfg = home.join(".config");
+            let chromium_checks: &[(&str, PathBuf)] = &[
+                ("Chrome", cfg.join("google-chrome")),
+                ("Chromium", cfg.join("chromium")),
+                ("Brave", cfg.join("BraveSoftware/Brave-Browser")),
+                ("Edge", cfg.join("microsoft-edge")),
+            ];
+            for (label, data_dir) in chromium_checks {
+                if data_dir.is_dir() {
+                    browsers_detected.push((*label).to_string());
+                    if chromium_profile_has_dlman(data_dir) {
+                        chrome_installed = true;
+                    }
+                }
+            }
+            let ff_profiles = home.join(".mozilla/firefox");
+            if ff_profiles.is_dir() {
+                browsers_detected.push("Firefox".to_string());
+                if firefox_profiles_have_dlman(&ff_profiles) {
+                    firefox_installed = true;
+                }
+            }
+        }
+    }
+
+    let any_installed = extension_connected || chrome_installed || firefox_installed || safari_enabled;
+
+    Ok(ExtensionSetupStatus {
+        extension_connected,
+        any_installed,
+        browsers_detected,
+        chrome_extracted,
+        chrome_installed,
+        firefox_extracted,
+        firefox_installed,
+        safari_installed,
+        safari_enabled,
+    })
+}

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { PanelGroup, Panel, PanelResizeHandle } from "react-resizable-panels";
 import { MenuBar } from "./MenuBar";
+import { ExtensionSetupBanner } from "@/components/ExtensionSetupBanner";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { MainContent } from "./MainContent";
 import { DevConsole } from "./DevConsole";
@@ -17,6 +18,9 @@ export function Layout() {
     <div className="flex flex-col h-screen overflow-hidden bg-background">
       {/* Menu Bar */}
       <MenuBar />
+
+      {/* First-run / missing browser extension suggestion banner */}
+      <ExtensionSetupBanner />
 
       {/* Main Content Area */}
       <div className="flex-1 overflow-hidden">

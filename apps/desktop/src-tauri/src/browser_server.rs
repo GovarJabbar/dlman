@@ -24,7 +24,18 @@ use dlman_types::{CoreEvent, Download, MediaDownloadRequest, MediaDownloadRespon
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+static EXTENSION_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_extension_seen() {
+    EXTENSION_SEEN.store(true, Ordering::Relaxed);
+}
+
+pub fn is_extension_connected() -> bool {
+    EXTENSION_SEEN.load(Ordering::Relaxed)
+}
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tower_http::cors::{Any, CorsLayer};
@@ -304,7 +315,11 @@ async fn handle_show_batch_dialog(
 
 async fn handle_status(
     State(state): axum::extract::State<SharedState>,
+    headers: axum::http::HeaderMap,
 ) -> impl axum::response::IntoResponse {
+    if from_extension(&headers) {
+        mark_extension_seen();
+    }
     let state = state.read().await;
     let downloads = state.core.get_all_downloads().await.unwrap_or_default();
     let queues = state.core.get_queues().await;
@@ -526,6 +541,7 @@ async fn handle_websocket(
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
+    mark_extension_seen();
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     // Create an mpsc channel so the event-forwarding task can send to the WS sender
@@ -649,14 +665,18 @@ pub struct SocialRequest {
 /// These start downloads without a dialog, so only the extension may call them:
 /// a web page's fetch to localhost carries its own https:// Origin, which it can't forge.
 fn from_extension(headers: &axum::http::HeaderMap) -> bool {
-    headers
+    let ok = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map_or(false, |o| {
             o.starts_with("chrome-extension://")
                 || o.starts_with("moz-extension://")
                 || o.starts_with("safari-web-extension://")
-        })
+        });
+    if ok {
+        mark_extension_seen();
+    }
+    ok
 }
 
 fn social_error(status: axum::http::StatusCode, msg: String) -> axum::response::Response {

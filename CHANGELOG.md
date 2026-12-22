@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.12.2] - 2026-12-22
+
+### ✨ New Features
+- **First-Run Extension Detection & Setup Banner:** Detects installed browsers (Chrome, Brave, Edge, Firefox, Safari) and checks whether the DLMan extension is installed/connected; shows a one-click **Set Up Extension** banner on fresh installs and per-browser status pills inside **Settings → Extensions**.
+- **Automatic Extension Sync & Reload on App Update:** When DLMan updates to a new version, managed local extension folders refresh automatically on startup, the extension auto-reloads once cleanly (or shows a 1-click **Reload** banner + amber `↑` badge if loaded from a custom folder/Firefox), and already-open YouTube/Facebook/TikTok tabs re-inject automatically so you don't need to manually press ⌘R / F5.
+
+### 🐛 Bug Fixes
+- **Extension Reload Safety:** Fixed `TypeError: Cannot read properties of undefined (reading 'sendMessage')` when clicking Download on a tab left open after reloading the extension — now displays a clickable **"Extension updated — click here to refresh tab"** prompt.
+
+## [1.12.1] - 2026-12-21
+
+### ✨ New Features
+- **Full 4K / 8K YouTube Support & One-Click Premiere-Ready MP4 Conversion:** Supports VP9 WebM + Opus, AV1/H.264 MP4 + AAC, HDR, 60fps, ultrawide/portrait, and one-click `→ MP4` / `→ H.264` conversion (macOS VideoToolbox hardware acceleration + libx264 fallback).
+- **10×–1000× Faster Click-to-Download & Compact Menu:** Fast onedir `yt-dlp` bundle + background startup warm-up, 15-minute resolve cache, silent extension background prefetch, and compact 6-row default menu with expandable `More formats (HDR / AV1 / WebM) ▾`.
+- **All-in-One Self-Contained Installers & Signed Auto-Updater:** Bundles pinned, SHA-256-verified `yt-dlp`, redistributable GPLv3 `FFmpeg 9.1`, `deno`, Chrome/Firefox/Safari extensions, offline walkthrough video, and signed 1-click in-app GitHub Releases auto-update (`latest.json`).
+
 ## [1.11.1] - 2026-06-30
 
 ### 🐛 Bug Fixes

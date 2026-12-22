@@ -61,6 +61,7 @@ import {
 } from '@/components/ui/select';
 
 import { useUIStore } from '@/stores/ui';
+import type { ExtensionSetupStatus } from '@/components/ExtensionSetupBanner';
 import { useSettingsStore } from '@/stores/settings';
 import { useCategoryStore, Category } from '@/stores/categories';
 import { useCredentialsStore } from '@/stores/credentials';
@@ -88,13 +89,34 @@ const tabs: { id: SettingsTab; icon: React.ReactNode }[] = [
 ];
 
 export function SettingsDialog() {
-  const { showSettingsDialog, setShowSettingsDialog, consoleLogLimits, setConsoleLogLimits } = useUIStore();
+  const {
+    showSettingsDialog,
+    setShowSettingsDialog,
+    settingsInitialTab,
+    clearSettingsInitialTab,
+    consoleLogLimits,
+    setConsoleLogLimits,
+  } = useUIStore();
   const { settings, updateSettings, setTheme } = useSettingsStore();
   const { t } = useTranslation();
   const { categories, updateCategory, removeCategory } = useCategoryStore();
   const { credentials, loadFromBackend: loadCredentials, addCredential, updateCredential, deleteCredential } = useCredentialsStore();
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('downloads');
+  const [extStatus, setExtStatus] = useState<ExtensionSetupStatus | null>(null);
+  const [isCheckingExt, setIsCheckingExt] = useState(false);
+
+  const refreshExtStatus = useCallback(async () => {
+    setIsCheckingExt(true);
+    try {
+      const res = await invoke<ExtensionSetupStatus>('check_extension_status');
+      setExtStatus(res);
+    } catch {
+      // Ignore outside Tauri
+    } finally {
+      setIsCheckingExt(false);
+    }
+  }, []);
   const [localSettings, setLocalSettings] = useState<SettingsType>(settings);
   const [categoryPaths, setCategoryPaths] = useState<Map<string, string>>(new Map());
   const [isSaving, setIsSaving] = useState(false);
@@ -120,6 +142,10 @@ export function SettingsDialog() {
   // Sync local settings when dialog opens or settings change
   useEffect(() => {
     if (showSettingsDialog) {
+      if (settingsInitialTab) {
+        setActiveTab(settingsInitialTab as SettingsTab);
+        clearSettingsInitialTab();
+      }
       setLocalSettings(settings);
       // Initialize category paths from categories store
       const paths = new Map<string, string>();
@@ -131,7 +157,13 @@ export function SettingsDialog() {
       // Load credentials when dialog opens
       loadCredentials();
     }
-  }, [showSettingsDialog, settings, categories, loadCredentials]);
+  }, [showSettingsDialog, settingsInitialTab, clearSettingsInitialTab, settings, categories, loadCredentials]);
+
+  useEffect(() => {
+    if (showSettingsDialog && activeTab === 'extensions') {
+      void refreshExtStatus();
+    }
+  }, [showSettingsDialog, activeTab, refreshExtStatus]);
 
   // Credential form helpers
   const resetCredentialForm = useCallback(() => {
@@ -984,10 +1016,35 @@ export function SettingsDialog() {
                 {t('settings.browserExtensionsDesc')}
               </p>
 
-              <div className="p-2.5 px-3 rounded-lg bg-muted/60 border text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">All-in-one local bundle:</span>{' '}
-                Chrome, Firefox &amp; Safari extensions plus <code className="px-1 rounded bg-background">yt-dlp</code>,{' '}
-                <code className="px-1 rounded bg-background">ffmpeg</code>, and <code className="px-1 rounded bg-background">deno</code> are included offline — no store needed.
+              <div className="p-2.5 px-3 rounded-lg bg-muted/60 border text-xs text-muted-foreground flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-medium text-foreground">All-in-one local bundle:</span>{' '}
+                  Chrome, Firefox &amp; Safari extensions plus <code className="px-1 rounded bg-background">yt-dlp</code>,{' '}
+                  <code className="px-1 rounded bg-background">ffmpeg</code>, and <code className="px-1 rounded bg-background">deno</code> are included offline — no store needed.
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {extStatus && (
+                    <span
+                      className={
+                        extStatus.extension_connected
+                          ? 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                          : 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                      }
+                    >
+                      {extStatus.extension_connected ? '● Connected' : '○ Not connected'}
+                    </span>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => void refreshExtStatus()}
+                    disabled={isCheckingExt}
+                  >
+                    <RotateCcw className={`h-3 w-3 mr-1 ${isCheckingExt ? 'animate-spin' : ''}`} />
+                    Check
+                  </Button>
+                </div>
               </div>
 
               <div className="grid gap-3">
@@ -999,7 +1056,26 @@ export function SettingsDialog() {
                         <Chrome className="h-5 w-5 text-white" />
                       </div>
                       <div className="min-w-0">
-                        <p className="font-medium leading-tight">{t('settings.chromeTitle')}</p>
+                        <div className="flex items-center gap-2">
+                          <p className="font-medium leading-tight">{t('settings.chromeTitle')}</p>
+                          {extStatus && (
+                            <span
+                              className={
+                                extStatus.chrome_installed
+                                  ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  : extStatus.chrome_extracted
+                                    ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                    : 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-muted text-muted-foreground'
+                              }
+                            >
+                              {extStatus.chrome_installed
+                                ? 'Installed'
+                                : extStatus.chrome_extracted
+                                  ? 'Folder ready'
+                                  : 'Not installed'}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-muted-foreground">{t('settings.chromeDesc')}</p>
                       </div>
                     </div>
@@ -1010,6 +1086,7 @@ export function SettingsDialog() {
                         onClick={async () => {
                           try {
                             const dest = await invoke<string>('install_local_extension', { browser: 'chrome' });
+                            void refreshExtStatus();
                             toast.success('Chrome extension folder ready', {
                               description: `Open chrome://extensions → Developer mode → Load unpacked → ${dest}`,
                             });
@@ -1056,7 +1133,26 @@ export function SettingsDialog() {
                         </svg>
                       </div>
                       <div className="min-w-0">
-                        <p className="font-medium leading-tight">{t('settings.firefoxTitle')}</p>
+                        <div className="flex items-center gap-2">
+                          <p className="font-medium leading-tight">{t('settings.firefoxTitle')}</p>
+                          {extStatus && (
+                            <span
+                              className={
+                                extStatus.firefox_installed
+                                  ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  : extStatus.firefox_extracted
+                                    ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                    : 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-muted text-muted-foreground'
+                              }
+                            >
+                              {extStatus.firefox_installed
+                                ? 'Installed'
+                                : extStatus.firefox_extracted
+                                  ? 'Folder ready'
+                                  : 'Not installed'}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-muted-foreground">{t('settings.firefoxDesc')}</p>
                       </div>
                     </div>
@@ -1067,6 +1163,7 @@ export function SettingsDialog() {
                         onClick={async () => {
                           try {
                             const dest = await invoke<string>('install_local_extension', { browser: 'firefox' });
+                            void refreshExtStatus();
                             toast.success('Firefox extension folder ready', {
                               description: `Open about:debugging → Load Temporary Add-on → ${dest}/manifest.json`,
                             });
@@ -1112,7 +1209,26 @@ export function SettingsDialog() {
                           <Compass className="h-5 w-5 text-white" />
                         </div>
                         <div className="min-w-0">
-                          <p className="font-medium leading-tight">Safari (macOS)</p>
+                          <div className="flex items-center gap-2">
+                            <p className="font-medium leading-tight">Safari (macOS)</p>
+                            {extStatus && (
+                              <span
+                                className={
+                                  extStatus.safari_enabled
+                                    ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                    : extStatus.safari_installed
+                                      ? 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      : 'px-1.5 py-0.5 rounded text-[10px] font-medium bg-muted text-muted-foreground'
+                                }
+                              >
+                                {extStatus.safari_enabled
+                                  ? 'Enabled'
+                                  : extStatus.safari_installed
+                                    ? 'Installed — enable in Safari'
+                                    : 'Not installed'}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-muted-foreground">Native Safari Web Extension (macOS 12+)</p>
                         </div>
                       </div>
@@ -1123,6 +1239,7 @@ export function SettingsDialog() {
                           onClick={async () => {
                             try {
                               const dest = await invoke<string>('install_local_extension', { browser: 'safari' });
+                              void refreshExtStatus();
                               toast.success('DLMan for Safari installed & opened', {
                                 description: `Installed at ${dest}. Enable it in Safari → Settings → Extensions.`,
                               });

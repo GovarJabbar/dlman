@@ -19,6 +19,7 @@ interface UIState {
   showQueueManagerDialog: boolean;
   showCategoryDialog: boolean;
   showSettingsDialog: boolean;
+  settingsInitialTab: string | null;
   showAboutDialog: boolean;
   showDevConsole: boolean;
   confirmDialogOpen: boolean;
@@ -50,6 +51,8 @@ interface UIState {
   setShowQueueManagerDialog: (open: boolean) => void;
   setShowCategoryDialog: (open: boolean) => void;
   setShowSettingsDialog: (open: boolean) => void;
+  openSettingsTab: (tab: string) => void;
+  clearSettingsInitialTab: () => void;
   setShowAboutDialog: (open: boolean) => void;
   setShowDevConsole: (open: boolean) => void;
   setShowBulkDeleteDialog: (open: boolean) => void;
@@ -98,6 +101,7 @@ export const useUIStore = create<UIState>((set) => ({
   showQueueManagerDialog: false,
   showCategoryDialog: false,
   showSettingsDialog: false,
+  settingsInitialTab: null,
   showAboutDialog: false,
   showDevConsole: true,
   confirmDialogOpen: false,
@@ -120,7 +124,14 @@ export const useUIStore = create<UIState>((set) => ({
   setShowBatchImportDialog: (open) => set({ showBatchImportDialog: open }),
   setShowQueueManagerDialog: (open) => set({ showQueueManagerDialog: open }),
   setShowCategoryDialog: (open) => set({ showCategoryDialog: open }),
-  setShowSettingsDialog: (open) => set({ showSettingsDialog: open }),
+  setShowSettingsDialog: (open) =>
+    set((state) => ({
+      showSettingsDialog: open,
+      settingsInitialTab: open ? state.settingsInitialTab : null,
+    })),
+  openSettingsTab: (tab) =>
+    set({ showSettingsDialog: true, settingsInitialTab: tab }),
+  clearSettingsInitialTab: () => set({ settingsInitialTab: null }),
   setShowAboutDialog: (open) => set({ showAboutDialog: open }),
   setShowDevConsole: (open) => set({ showDevConsole: open }),
   setShowBulkDeleteDialog: (open) => set({ showBulkDeleteDialog: open }),

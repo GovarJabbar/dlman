@@ -162,6 +162,7 @@ pub fn run() {
             commands::move_download_file,
             commands::convert_download_to_mp4,
             commands::install_local_extension,
+            commands::check_extension_status,
             // Window commands
             commands::show_add_download_popup,
             // Dev commands
