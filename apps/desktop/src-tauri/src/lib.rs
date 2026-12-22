@@ -69,6 +69,12 @@ pub fn run() {
                     // Warm up bundled yt-dlp once in the background so Gatekeeper / Defender
                     // finishes scanning on app launch instead of delaying the user's first click.
                     tauri::async_runtime::spawn(dlman_core::social::warm_up());
+
+                    // Silently refresh any managed local extension folders if DLMan was updated.
+                    let sync_handle = app.handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        commands::sync_managed_extensions_on_startup(sync_handle);
+                    });
                     
                     app.manage(state);
                     tracing::info!("DLMan initialized successfully");

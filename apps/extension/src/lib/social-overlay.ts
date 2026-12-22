@@ -127,6 +127,8 @@ export class SocialOverlay {
   };
 
   constructor(onToast: (title: string, msg: string) => void) {
+    // Clean up any stale overlay left by a previous extension version after auto-reload + re-inject.
+    document.querySelectorAll('dlman-overlay').forEach((el) => el.remove());
     this.onToast = onToast;
     this.host = document.createElement('dlman-overlay');
     this.host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;display:none;pointer-events:none';
@@ -267,10 +269,20 @@ export class SocialOverlay {
     return dd;
   }
 
-  private message(text: string) {
+  private message(text: string, onClick?: () => void) {
     const m = document.createElement('div');
     m.className = 'dd-msg';
     m.textContent = text;
+    if (onClick) {
+      m.style.cursor = 'pointer';
+      m.style.color = '#93c5fd';
+      m.style.textDecoration = 'underline';
+      m.addEventListener('click', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        onClick();
+      });
+    }
     this.menu().appendChild(m);
   }
 
@@ -331,7 +343,13 @@ export class SocialOverlay {
       res = await this.resolveLink(link);
       if (this.link !== link || !this.dd) return; // navigated away / closed meanwhile
     }
-    if (!res.success) return this.message(res.error || 'DLMan is not running');
+    if (!res.success) {
+      const errText = res.error || 'DLMan is not running';
+      if (/refresh this tab/i.test(errText)) {
+        return this.message('Extension updated — click here to refresh tab', () => location.reload());
+      }
+      return this.message(errText);
+    }
 
     const dd = this.menu();
     const hdr = document.createElement('div');

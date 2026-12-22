@@ -61,6 +61,8 @@ pub struct ShowDialogResponse {
 pub struct StatusResponse {
     pub connected: bool,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
     pub active_downloads: usize,
     pub queues: usize,
 }
@@ -320,6 +322,7 @@ async fn handle_status(
     axum::Json(StatusResponse {
         connected: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        extension_version: crate::commands::bundled_extension_version(&state.app_handle),
         active_downloads: active,
         queues: queues.len(),
     })

@@ -8,7 +8,7 @@ import { SiteToggle } from './components/SiteToggle';
 import { Footer } from './components/Footer';
 
 export default function App() {
-  const { init, isConnecting, settings } = usePopupStore();
+  const { init, isConnecting, settings, extensionVersion, extensionUpdateVersion, reloadExtension } = usePopupStore();
 
   useEffect(() => {
     init();
@@ -56,6 +56,25 @@ export default function App() {
         ) : (
           <div className="flex-1 flex flex-col">
             <ConnectionStatus />
+            {extensionUpdateVersion && (
+              <div className="mx-3 mt-2 p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-foreground leading-tight">
+                    DLMan updated to v{extensionUpdateVersion}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground leading-snug mt-0.5">
+                    Extension is v{extensionVersion || 'old'}. Reload to apply update.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void reloadExtension()}
+                  className="shrink-0 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-black transition-colors"
+                >
+                  Reload
+                </button>
+              </div>
+            )}
             <AddWithApp />
             <div className="flex-1 overflow-hidden flex flex-col p-3 gap-3">
               <SiteToggle />

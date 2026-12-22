@@ -163,6 +163,22 @@ function buildSafariExtension(chromeDistDir, safariStageDir) {
   }
 }
 
+// Keep the bundled extension version aligned with the desktop app's tauri.conf.json version
+// so the extension can detect desktop updates and auto-reload / prompt the user accurately.
+const tauriConfPath = path.join(ROOT, 'apps/desktop/src-tauri/tauri.conf.json');
+const wxtConfPath = path.join(ROOT, 'apps/extension/wxt.config.ts');
+if (fs.existsSync(tauriConfPath) && fs.existsSync(wxtConfPath)) {
+  const appVersion = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8')).version;
+  if (appVersion) {
+    const wxtSrc = fs.readFileSync(wxtConfPath, 'utf8');
+    const updatedWxt = wxtSrc.replace(/version:\s*'[^']*'/, `version: '${appVersion}'`);
+    if (updatedWxt !== wxtSrc) {
+      fs.writeFileSync(wxtConfPath, updatedWxt);
+      console.log(`==> Synced extension manifest version to ${appVersion}`);
+    }
+  }
+}
+
 console.log('==> Building browser extensions (Chrome + Firefox)...');
 execSync('pnpm --filter @dlman/extension build:all', { cwd: ROOT, stdio: 'inherit' });
 execSync('pnpm --filter @dlman/extension zip:firefox', { cwd: ROOT, stdio: 'inherit' });

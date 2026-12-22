@@ -23,6 +23,107 @@ export default defineBackground(() => {
 
   let currentSettings: ExtensionSettings | null = null;
   let connectionStatus: 'connected' | 'disconnected' | 'connecting' = 'disconnected';
+  let extensionUpdateVersion: string | null = null;
+  const AUTO_RELOAD_STORAGE_KEY = 'dlman_last_auto_reload_ver';
+
+  function compareSemver(a: string, b: string): number {
+    const parse = (v: string) =>
+      v.replace(/^v/i, '').split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  /**
+   * Compare desktop app's bundled extension version against our own manifest version.
+   * - If desktop updated our managed unpacked folder on disk, auto-reload ONCE cleanly
+   *   when idle (guarded by storage so unmanaged folders never loop).
+   * - If still mismatched after auto-reload (custom folder / Firefox), show an update
+   *   badge + 1-click "Reload Extension" banner in the popup.
+   */
+  async function checkExtensionVersionSync() {
+    try {
+      const client = getDlmanClient({ port: currentSettings?.port || 7899 });
+      const status = await client.getStatus();
+      const targetVer = status?.extension_version || status?.version;
+      const ownVer = browser.runtime.getManifest?.().version;
+      if (!targetVer || !ownVer) return;
+
+      if (compareSemver(targetVer, ownVer) > 0) {
+        let lastAutoReloaded: string | null = null;
+        try {
+          const stored = await browser.storage.local.get(AUTO_RELOAD_STORAGE_KEY);
+          lastAutoReloaded = (stored?.[AUTO_RELOAD_STORAGE_KEY] as string) || null;
+        } catch {
+          // Ignore storage read errors
+        }
+
+        // Auto-reload once when idle so unpacked managed extensions pick up desktop updates with zero clicks.
+        if (
+          lastAutoReloaded !== targetVer &&
+          (status.active_downloads ?? 0) === 0 &&
+          typeof browser.runtime.reload === 'function'
+        ) {
+          try {
+            await browser.storage.local.set({ [AUTO_RELOAD_STORAGE_KEY]: targetVer });
+          } catch {
+            // Best-effort loop guard
+          }
+          console.log(`[DLMan] Desktop updated to v${targetVer} (extension v${ownVer}) — auto-reloading extension`);
+          browser.runtime.reload();
+          return;
+        }
+
+        extensionUpdateVersion = targetVer;
+        updateBadge();
+      } else {
+        if (extensionUpdateVersion !== null) {
+          extensionUpdateVersion = null;
+          updateBadge();
+        }
+      }
+    } catch {
+      // Ignore transient status fetch failures
+    }
+  }
+
+  /**
+   * Re-inject the updated content script into any already-open YouTube / Facebook / TikTok
+   * tabs after an extension install or reload so users don't hit invalidated-context errors
+   * or need to manually press Cmd+R / F5.
+   */
+  async function reinjectOpenSocialTabs() {
+    const scripting = (browser as any).scripting || (typeof chrome !== 'undefined' ? (chrome as any).scripting : null);
+    if (!scripting?.executeScript || !browser.tabs?.query) return;
+    try {
+      const tabs = await browser.tabs.query({
+        url: ['*://*.youtube.com/*', '*://*.facebook.com/*', '*://*.tiktok.com/*'],
+      });
+      for (const tab of tabs) {
+        if (tab.id == null) continue;
+        try {
+          await scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['content-scripts/content.js'],
+          });
+        } catch {
+          // Restricted or unloaded tab — ignore
+        }
+      }
+    } catch {
+      // Ignore if tabs/scripting query is unavailable (e.g. Safari/Firefox MV2)
+    }
+  }
+
+  browser.runtime.onInstalled?.addListener((details) => {
+    if (details.reason === 'install' || details.reason === 'update') {
+      void reinjectOpenSocialTabs();
+    }
+  });
 
   // Name for the periodic reconnection alarm
   const RECONNECT_ALARM = 'dlman-reconnect';
@@ -83,8 +184,12 @@ export default defineBackground(() => {
     browser.alarms.onAlarm.addListener(async (alarm) => {
       if (alarm.name !== RECONNECT_ALARM) return;
 
-      // Only reconnect if enabled and currently disconnected
-      if (!currentSettings?.enabled || connectionStatus === 'connected') return;
+      if (!currentSettings?.enabled) return;
+
+      if (connectionStatus === 'connected') {
+        await checkExtensionVersionSync();
+        return;
+      }
 
       console.log('[DLMan] Alarm: attempting reconnection...');
       await connectToDlman();
@@ -163,6 +268,7 @@ export default defineBackground(() => {
       console.log('[DLMan] Connected via HTTP only (WebSocket unavailable)');
     }
     updateBadge();
+    await checkExtensionVersionSync();
   }
 
   // ============================================================================
@@ -767,7 +873,12 @@ export default defineBackground(() => {
 
     switch (connectionStatus) {
       case 'connected':
-        actionApi.setBadgeText({ text: '' });
+        if (extensionUpdateVersion) {
+          actionApi.setBadgeText({ text: '↑' });
+          actionApi.setBadgeBackgroundColor({ color: '#f59e0b' });
+        } else {
+          actionApi.setBadgeText({ text: '' });
+        }
         break;
       case 'connecting':
         actionApi.setBadgeText({ text: '...' });
@@ -815,12 +926,29 @@ export default defineBackground(() => {
             updateBadge();
           }
 
+          if (isAvailable) {
+            await checkExtensionVersionSync();
+          }
+
           sendResponse({
             enabled: currentSettings?.enabled,
             connected: isAvailable,
             connectionStatus: isAvailable ? 'connected' : connectionStatus,
+            extensionVersion: browser.runtime.getManifest?.().version || null,
+            extensionUpdateVersion,
           });
         })();
+        return true;
+
+      case 'reload-extension':
+        sendResponse({ ok: true });
+        setTimeout(() => {
+          try {
+            browser.runtime.reload();
+          } catch {
+            // Ignore if unsupported
+          }
+        }, 80);
         return true;
 
       case 'add-download':

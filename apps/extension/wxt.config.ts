@@ -43,7 +43,7 @@ export default defineConfig({
   manifest: {
     name: 'DLMan - Download Manager',
     description: 'Intercept browser downloads and send them to DLMan desktop app for faster, resumable downloads with queue management.',
-    version: '1.9.2',
+    version: '1.12.1',
     // Firefox-specific settings - REQUIRED for Firefox Add-ons
     browser_specific_settings: {
       gecko: {
@@ -67,6 +67,7 @@ export default defineConfig({
       'alarms',         // Periodic reconnection to DLMan desktop app
       'cookies',        // Read browser cookies to pass session auth to downloads
       'webRequest',     // Detect media stream URLs (HLS/DASH/video) loaded by pages
+      'scripting',      // Re-inject content scripts into open video tabs after extension reload
     ],
     host_permissions: [
       'http://localhost:*/*',  // Communicate with DLMan desktop app HTTP API

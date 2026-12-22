@@ -8,6 +8,8 @@ interface PopupState {
   // Connection
   isConnected: boolean;
   isConnecting: boolean;
+  extensionVersion: string | null;
+  extensionUpdateVersion: string | null;
   
   // Data
   settings: ExtensionSettings | null;
@@ -25,6 +27,7 @@ interface PopupState {
   cleanup: () => void;
   refresh: () => Promise<void>;
   retryConnection: () => Promise<void>;
+  reloadExtension: () => Promise<void>;
   setTab: (tab: 'downloads' | 'queues' | 'settings') => void;
   toggleEnabled: () => Promise<void>;
   toggleSite: () => Promise<void>;
@@ -35,6 +38,8 @@ export const usePopupStore = create<PopupState>((set, get) => ({
   // Initial state
   isConnected: false,
   isConnecting: false,
+  extensionVersion: null,
+  extensionUpdateVersion: null,
   settings: null,
   downloads: [],
   queues: [],
@@ -79,6 +84,8 @@ export const usePopupStore = create<PopupState>((set, get) => ({
         enabled?: boolean;
         connected?: boolean;
         connectionStatus?: string;
+        extensionVersion?: string | null;
+        extensionUpdateVersion?: string | null;
       }
       let response = await browser.runtime.sendMessage({ type: 'get-status' }) as StatusResponse;
 
@@ -89,7 +96,11 @@ export const usePopupStore = create<PopupState>((set, get) => ({
         response = { ...response, connected: connectResponse?.connected || false };
       }
 
-      set({ isConnected: response?.connected || false });
+      set({
+        isConnected: response?.connected || false,
+        extensionVersion: response?.extensionVersion || null,
+        extensionUpdateVersion: response?.extensionUpdateVersion || null,
+      });
 
       // Fetch data if connected
       if (response?.connected) {
@@ -164,6 +175,18 @@ export const usePopupStore = create<PopupState>((set, get) => ({
       set({ isConnected: false });
     } finally {
       set({ isConnecting: false });
+    }
+  },
+
+  reloadExtension: async () => {
+    try {
+      await browser.runtime.sendMessage({ type: 'reload-extension' });
+    } catch {
+      try {
+        browser.runtime.reload();
+      } catch {
+        // Ignore
+      }
     }
   },
 

@@ -1081,3 +1081,125 @@ pub async fn install_local_extension(
     let _ = open_folder(dest_str.clone()).await;
     Ok(dest_str)
 }
+
+fn manifest_version(dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")?.as_str().map(|s| s.to_string())
+}
+
+fn managed_extension_base_dir(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app_handle;
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications").join("DLMan Extensions"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app_handle.path().app_data_dir().ok().map(|d| d.join("extensions"))
+    }
+}
+
+fn find_bundled_extension_dir(app_handle: &tauri::AppHandle, sub: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app_handle.path().resource_dir() {
+        candidates.push(res_dir.join("resources").join("extensions").join(sub));
+        candidates.push(res_dir.join("extensions").join(sub));
+    }
+    candidates.into_iter().find(|p| p.join("manifest.json").is_file())
+}
+
+/// Version string of the browser extension bundled inside this DLMan desktop build.
+pub fn bundled_extension_version(app_handle: &tauri::AppHandle) -> Option<String> {
+    find_bundled_extension_dir(app_handle, "chrome")
+        .and_then(|p| manifest_version(&p))
+        .or_else(|| Some(env!("CARGO_PKG_VERSION").to_string()))
+}
+
+/// Silently refresh any previously installed, `.dlman-managed` local extension folders
+/// when DLMan updates to a newer version so Chrome/Firefox can reload straight into
+/// the new extension without the user re-extracting folders manually.
+pub fn sync_managed_extensions_on_startup(app_handle: tauri::AppHandle) {
+    let Some(base_dir) = managed_extension_base_dir(&app_handle) else {
+        return;
+    };
+    for (sub, folder_name) in [
+        ("chrome", "DLMan-Extension-Chrome"),
+        ("firefox", "DLMan-Extension-Firefox"),
+    ] {
+        let dest = base_dir.join(folder_name);
+        if !dest.join(".dlman-managed").is_file() {
+            continue;
+        }
+        let Some(src) = find_bundled_extension_dir(&app_handle, sub) else {
+            continue;
+        };
+        let src_ver = manifest_version(&src);
+        let dst_ver = manifest_version(&dest);
+        if src_ver.is_some() && src_ver == dst_ver {
+            continue;
+        }
+        if std::fs::remove_dir_all(&dest).is_ok() && copy_dir_recursive(&src, &dest).is_ok() {
+            let _ = std::fs::write(dest.join(".dlman-managed"), "dlman\n");
+            tracing::info!(
+                "[extensions] Auto-synced {} ({:?} -> {:?})",
+                folder_name,
+                dst_ver,
+                src_ver
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let dest = home.join("Applications").join("DLMan for Safari.app");
+            let is_ours = std::fs::read_to_string(dest.join("Contents/Info.plist"))
+                .map(|s| s.contains("com.dlman.DLMan-for-Safari"))
+                .unwrap_or(false);
+            if is_ours {
+                let src = app_handle
+                    .path()
+                    .resource_dir()
+                    .ok()
+                    .map(|r| r.join("resources/extensions/safari/DLMan for Safari.app"))
+                    .filter(|p| p.join("Contents/Info.plist").is_file());
+                if let Some(src) = src {
+                    let src_ext_ver = manifest_version(
+                        &src.join("Contents/PlugIns/DLMan for Safari Extension.appex/Contents/Resources"),
+                    );
+                    let dst_ext_ver = manifest_version(
+                        &dest.join("Contents/PlugIns/DLMan for Safari Extension.appex/Contents/Resources"),
+                    );
+                    if src_ext_ver.is_some() && src_ext_ver != dst_ext_ver {
+                        if std::fs::remove_dir_all(&dest).is_ok()
+                            && std::process::Command::new("ditto")
+                                .arg(&src)
+                                .arg(&dest)
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                        {
+                            let _ = std::process::Command::new("xattr").args(["-cr"]).arg(&dest).status();
+                            let _ = std::process::Command::new(
+                                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                            )
+                            .args(["-f"])
+                            .arg(&dest)
+                            .status();
+                            let _ = std::process::Command::new("pluginkit")
+                                .args(["-a"])
+                                .arg(dest.join("Contents/PlugIns/DLMan for Safari Extension.appex"))
+                                .status();
+                            tracing::info!(
+                                "[extensions] Auto-synced DLMan for Safari.app ({:?} -> {:?})",
+                                dst_ext_ver,
+                                src_ext_ver
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

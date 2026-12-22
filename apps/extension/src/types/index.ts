@@ -162,6 +162,7 @@ export interface ShowDialogResponse {
 export interface StatusResponse {
   connected: boolean;
   version: string;
+  extension_version?: string;
   active_downloads: number;
   queues: number;
 }
